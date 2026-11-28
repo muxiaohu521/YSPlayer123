@@ -295,7 +295,6 @@ Release 签名支持通过环境变量注入正式密钥：
   - [Crosswalk 53](https://github.com/crosswalk-project/crosswalk)
   - [X5 TBS](https://x5.tencent.com/)
   - [Android System WebView](https://developer.android.google.cn/reference/android/webkit/WebView)
-- **app下载地址**：蓝奏云https://wwatk.lanzouv.com/b016l8evib 密码:3u55（安卓4.4，arm32）
 
 ---
 
