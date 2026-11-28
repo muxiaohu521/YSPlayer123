@@ -120,8 +120,8 @@ public class GeckoWebEngine implements WebEngine {
             GeckoRuntimeSettings.Builder builder = new GeckoRuntimeSettings.Builder()
                     .javaScriptEnabled(true)
                     .autoplayDefault(GeckoRuntimeSettings.AUTOPLAY_DEFAULT_ALLOWED)
-                    .remoteDebuggingEnabled(BuildConfig.LOG_ENABLED)
-                    .consoleOutput(BuildConfig.LOG_ENABLED);
+                    .remoteDebuggingEnabled(LogUtil.isEnabled())
+                    .consoleOutput(LogUtil.isEnabled());
             sRuntime = GeckoRuntime.create(context.getApplicationContext(), builder.build());
             loadExtension(sRuntime);
         }

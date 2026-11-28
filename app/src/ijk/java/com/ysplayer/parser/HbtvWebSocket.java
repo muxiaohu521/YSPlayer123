@@ -1,8 +1,5 @@
 package com.ysplayer.parser;
 
-import android.net.SSLCertificateSocketFactory;
-import android.util.Base64;
-
 import com.ysplayer.LogUtil;
 
 import java.io.ByteArrayOutputStream;
@@ -13,6 +10,7 @@ import java.net.InetSocketAddress;
 import java.security.SecureRandom;
 
 import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
 
 /**
  * 最小化 WebSocket 客户端（纯 Java SSLSocket 实现，RFC 6455）。
@@ -53,11 +51,10 @@ public final class HbtvWebSocket {
     public boolean connect(String host, int port, String path,
                            String origin, String userAgent, int timeoutMs) {
         try {
-            SSLCertificateSocketFactory factory =
-                    (SSLCertificateSocketFactory) SSLCertificateSocketFactory.getDefault(15000, null);
+            SSLSocketFactory factory = Platforms.get().sslSocketFactory();
             SSLSocket ssl = (SSLSocket) factory.createSocket();
             ssl.connect(new InetSocketAddress(host, port), timeoutMs);
-            factory.setHostname(ssl, host);
+            Platforms.get().setSni(ssl, host);
             ssl.setSoTimeout(15000);
             ssl.startHandshake();
 
@@ -67,7 +64,7 @@ public final class HbtvWebSocket {
 
             byte[] keyBytes = new byte[16];
             mRandom.nextBytes(keyBytes);
-            String key = Base64.encodeToString(keyBytes, Base64.NO_WRAP);
+            String key = Crypto.base64Encode(keyBytes);
 
             StringBuilder req = new StringBuilder(256);
             req.append("GET ").append(path).append(" HTTP/1.1\r\n");

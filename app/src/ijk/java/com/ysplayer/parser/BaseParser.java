@@ -8,14 +8,19 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public abstract class BaseParser implements ChannelParser {
 
     private static final String TAG = "BaseParser";
-    private static final ExecutorService sExecutor = Executors.newFixedThreadPool(4);
+    private static final ExecutorService sExecutor = new ThreadPoolExecutor(
+            4, 16, 60L, TimeUnit.SECONDS,
+            new LinkedBlockingQueue<Runnable>(64),
+            new ThreadPoolExecutor.CallerRunsPolicy());
 
     /**
      * 统一 UA 解析：UA 完全由项目 UA 机制（调用方传入的 userAgent）决定，

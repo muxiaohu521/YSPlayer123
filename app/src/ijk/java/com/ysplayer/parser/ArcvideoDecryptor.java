@@ -23,25 +23,67 @@ public final class ArcvideoDecryptor {
     private static final Pattern WORDS_PATTERN =
             Pattern.compile("words\\s*=\\s*\"([0-9a-fA-F]+)\"");
 
-    private static volatile byte[] sMasterKey;
-    private static volatile boolean sMasterKeyFetched;
-    private static final Object sMasterKeyLock = new Object();
-
+    private static final String MASTER_KEY_PERSIST_KEY = "arcvideo.master_key";
     private static final byte[] FALLBACK_MASTER_KEY =
             "qdxmtottarcvidet".getBytes();
+
+    private static volatile byte[] sMasterKey = loadMasterKey();  // 当前生效密钥（持久化优先，兜底内置硬编码）
+    private static volatile boolean sMasterKeyFetchStarted;       // 后台抓取是否已启动（并发去重）
+    private static final Object sMasterKeyLock = new Object();
 
     private ArcvideoDecryptor() {
     }
 
     private static byte[] getMasterKey() {
-        if (sMasterKey != null) return sMasterKey;
-        if (sMasterKeyFetched) return FALLBACK_MASTER_KEY;
+        ensureMasterKeyAsync();
+        return sMasterKey;
+    }
+
+    /** 后台异步抓取兜底：首次调用启动一次，抓取成功且变化时落盘，失败不替换旧值。 */
+    private static void ensureMasterKeyAsync() {
+        if (sMasterKeyFetchStarted) return;
         synchronized (sMasterKeyLock) {
-            if (sMasterKey != null) return sMasterKey;
-            if (sMasterKeyFetched) return FALLBACK_MASTER_KEY;
-            sMasterKey = fetchMasterKey();
-            sMasterKeyFetched = true;
-            return sMasterKey != null ? sMasterKey : FALLBACK_MASTER_KEY;
+            if (sMasterKeyFetchStarted) return;
+            sMasterKeyFetchStarted = true;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    byte[] fetched = fetchMasterKey();
+                    if (fetched != null && !java.util.Arrays.equals(fetched, sMasterKey)) {
+                        sMasterKey = fetched;
+                        persistMasterKey(fetched);
+                        LogUtil.i(TAG + ": MASTER_KEY refreshed from cloud and persisted");
+                    }
+                } catch (Exception e) {
+                    LogUtil.w(TAG + ": background MASTER_KEY fetch failed: " + e.getMessage());
+                }
+            }
+        }, "arcvideo-masterkey-refresh").start();
+    }
+
+    /** 冷启动加载密钥：优先持久化的历史成功值，否则回退内置硬编码。 */
+    private static byte[] loadMasterKey() {
+        try {
+            String hex = Platforms.get().readPersistedText(MASTER_KEY_PERSIST_KEY);
+            if (hex != null && !hex.isEmpty()) {
+                byte[] key = hexToBytes(hex);
+                if (key.length == 16) {
+                    LogUtil.i(TAG + ": MASTER_KEY loaded from persisted state");
+                    return key;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return FALLBACK_MASTER_KEY;
+    }
+
+    /** 云端抓到新密钥后落盘，供下次冷启动直接复用（失败静默忽略）。 */
+    private static void persistMasterKey(byte[] key) {
+        try {
+            Platforms.get().writePersistedText(MASTER_KEY_PERSIST_KEY, bytesToHex(key));
+        } catch (Exception ignored) {
         }
     }
 

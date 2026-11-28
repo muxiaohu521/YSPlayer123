@@ -1,11 +1,10 @@
 package com.ysplayer.parser;
 
-import android.util.Base64;
-
 import com.ysplayer.LogUtil;
 
 import org.json.JSONObject;
 
+import java.net.URL;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -32,6 +31,7 @@ public class IqiluParser extends BaseParser {
             Pattern.compile("var\\s+(\\w+)\\s*=\\s*['\"]([^'\"]+)['\"]");
     private static final Pattern SLUG_PAT =
             Pattern.compile("/live/([a-z0-9]+)", Pattern.CASE_INSENSITIVE);
+    private static LocalHttpProxy sProxy;
 
     @Override
     public String getName() {
@@ -41,6 +41,11 @@ public class IqiluParser extends BaseParser {
     @Override
     public boolean canParse(String url) {
         return url != null && url.contains(DOMAIN);
+    }
+
+    @Override
+    public void clearCache() {
+        stopProxy();
     }
 
     @Override
@@ -63,7 +68,8 @@ public class IqiluParser extends BaseParser {
                     if (auth == null || !auth.isValid()) {
                         String directM3u8 = extractM3u8FromHtml(html);
                         if (directM3u8 != null) {
-                            callback.onSuccess(buildSimpleResult(directM3u8,
+                            String localUrl = startProxy(directM3u8, headers, null, userAgent);
+                            callback.onSuccess(buildSimpleResult(localUrl,
                                     "山东频道", "默认", headers));
                             return;
                         }
@@ -90,12 +96,14 @@ public class IqiluParser extends BaseParser {
                     playHeaders.put("Origin", "https://v.iqilu.com");
                     playHeaders.put("Referer", url);
 
+                    String localUrl = startProxy(m3u8Url, playHeaders, auth, userAgent);
+
                     List<ParseResult.QualityOption> options = new ArrayList<>();
-                    options.add(new ParseResult.QualityOption(m3u8Url, "720P", 1280, 720));
+                    options.add(new ParseResult.QualityOption(localUrl, "720P", 1280, 720));
 
                     LogUtil.i(TAG + ": " + url + " -> " + name + " (720P)");
 
-                    callback.onSuccess(new ParseResult(m3u8Url, name, "720P",
+                    callback.onSuccess(new ParseResult(localUrl, name, "720P",
                             playHeaders, options));
 
                 } catch (Exception e) {
@@ -111,6 +119,41 @@ public class IqiluParser extends BaseParser {
         List<ParseResult.QualityOption> options = new ArrayList<>();
         options.add(new ParseResult.QualityOption(url, quality, 0, 0));
         return new ParseResult(url, title, quality, headers, options);
+    }
+
+    // 清单拉取与分片转发统一下沉到 LocalHttpProxy；有认证参数时 token 过期自动换流。
+    private String startProxy(String m3u8Url, Map<String, String> headers,
+                              final IqiluAuth auth, final String userAgent) {
+        stopProxy();
+        try {
+            String host = new URL(m3u8Url).getHost();
+            String base = m3u8Url.substring(0, m3u8Url.lastIndexOf('/') + 1);
+            LocalHttpProxy proxy = new LocalHttpProxy(host, m3u8Url, base, headers);
+            if (auth != null) {
+                proxy.setManifestUrlRefresher(new LocalHttpProxy.ManifestUrlRefresher() {
+                    @Override
+                    public String refreshM3u8Url() {
+                        return exchangeForStream(auth, userAgent);
+                    }
+                });
+                // 齐鲁 k/t 签名有效期约 5 分钟，且过期后 CDN 静默挂起（超时）不返回 403，
+                // 因此按 4 分钟间隔主动预签，在 token 到期前提前换新，避免播放卡顿。
+                proxy.setManifestRefreshIntervalMs(240000L);
+            }
+            proxy.start();
+            sProxy = proxy;
+            return proxy.getLocalUrl();
+        } catch (Exception e) {
+            LogUtil.e(TAG + ": proxy start failed", e);
+            return m3u8Url;
+        }
+    }
+
+    private static void stopProxy() {
+        if (sProxy != null) {
+            sProxy.stop();
+            sProxy = null;
+        }
     }
 
     private static class IqiluAuth {
@@ -245,7 +288,7 @@ public class IqiluParser extends BaseParser {
             Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
             cipher.init(Cipher.ENCRYPT_MODE, keySpec, ivSpec);
             byte[] encrypted = cipher.doFinal(plainText.getBytes("UTF-8"));
-            return Base64.encodeToString(encrypted, Base64.NO_WRAP);
+            return Crypto.base64Encode(encrypted);
         } catch (Exception e) {
             LogUtil.e(TAG + ": AES encrypt error", e);
             return null;
@@ -255,7 +298,7 @@ public class IqiluParser extends BaseParser {
     private static String aesDecryptWithKey(String base64Data, String keyStr) {
         try {
             byte[] keyBytes = keyStr.getBytes("UTF-8");
-            byte[] cipherText = Base64.decode(base64Data, Base64.DEFAULT);
+            byte[] cipherText = Crypto.base64Decode(base64Data);
             SecretKeySpec keySpec = new SecretKeySpec(keyBytes, "AES");
             IvParameterSpec ivSpec = new IvParameterSpec(ZERO_IV);
             Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");

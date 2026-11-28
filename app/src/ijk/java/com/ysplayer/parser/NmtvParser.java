@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 内蒙古广播电视台（奔腾融媒）解析器。
@@ -83,10 +84,27 @@ public class NmtvParser extends BaseParser {
     }
 
     private static volatile ListCache sListCache;
+    private static final Map<String, LocalHttpProxy> sProxies = new ConcurrentHashMap<>();
 
     @Override public String getName() { return "奔腾融媒(内蒙古)"; }
 
-    @Override public void clearCache() { sListCache = null; }
+    @Override public void clearCache() {
+        stopAllProxies();
+        sListCache = null;
+    }
+
+    private static void stopProxy(String key) {
+        LocalHttpProxy old = sProxies.remove(key);
+        if (old != null) {
+            old.stop();
+        }
+    }
+
+    private static void stopAllProxies() {
+        for (String k : new ArrayList<>(sProxies.keySet())) {
+            stopProxy(k);
+        }
+    }
 
     @Override public boolean canParse(String url) { return url != null && url.contains(DOMAIN); }
 
@@ -101,8 +119,9 @@ public class NmtvParser extends BaseParser {
                         def = CHANNELS[0];
                         LogUtil.i(TAG + ": channel not recognized, defaulting to " + def.displayName);
                     }
+                    final ChannelDef targetDef = def;
 
-                    String streamUrl = getStreamUrl(def, userAgent);
+                    String streamUrl = getStreamUrl(targetDef, userAgent);
                     if (streamUrl == null) {
                         callback.onError("内蒙古台未找到可用直播流");
                         return;
@@ -112,11 +131,29 @@ public class NmtvParser extends BaseParser {
                             "https://www.nmtv.cn/", userAgent);
                     headers.put("Referer", "https://www.nmtv.cn/");
 
-                    List<ParseResult.QualityOption> options = new ArrayList<>();
-                    options.add(new ParseResult.QualityOption(streamUrl, "720P", 1280, 720));
+                    // 清单拉取与分片转发统一下沉到 LocalHttpProxy
+                    stopAllProxies();
+                    String cdnHost = new java.net.URL(streamUrl).getHost();
+                    String m3u8Base = streamUrl.substring(0, streamUrl.lastIndexOf('/') + 1);
+                    LocalHttpProxy proxy = new LocalHttpProxy(cdnHost, streamUrl, m3u8Base, headers);
+                    // 被动续签兜底：清单失败（流名轮换/CDN 失效）时强制重拉频道列表换新地址。
+                    // 内蒙古流地址长效、无短效签名，无需主动预签。
+                    proxy.setManifestUrlRefresher(new LocalHttpProxy.ManifestUrlRefresher() {
+                        @Override
+                        public String refreshM3u8Url() {
+                            String fresh = getStreamUrl(targetDef, userAgent, true);
+                            return (fresh == null || fresh.isEmpty()) ? null : fresh;
+                        }
+                    });
+                    int port = proxy.start();
+                    sProxies.put(def.displayName, proxy);
+                    String localUrl = proxy.getLocalUrl();
 
-                    LogUtil.i(TAG + ": parsed -> " + def.displayName);
-                    callback.onSuccess(new ParseResult(streamUrl, def.displayName, "720P", headers, options));
+                    List<ParseResult.QualityOption> options = new ArrayList<>();
+                    options.add(new ParseResult.QualityOption(localUrl, "720P", 1280, 720));
+
+                    LogUtil.i(TAG + ": parsed -> " + def.displayName + " via proxy " + localUrl);
+                    callback.onSuccess(new ParseResult(localUrl, def.displayName, "720P", headers, options));
                 } catch (Exception e) {
                     LogUtil.e(TAG + ": parse failed", e);
                     callback.onError("内蒙古台解析异常: " + e.getMessage());
@@ -145,9 +182,14 @@ public class NmtvParser extends BaseParser {
     }
 
     private String getStreamUrl(ChannelDef def, String userAgent) {
+        return getStreamUrl(def, userAgent, false);
+    }
+
+    /** @param forceRefresh 续签时绕过缓存，强制重拉频道列表换新地址。 */
+    private String getStreamUrl(ChannelDef def, String userAgent, boolean forceRefresh) {
         long now = System.currentTimeMillis();
         ListCache cache = sListCache;
-        if (cache != null && (cache.expiresAt > now || cache.retryAt > now)) {
+        if (!forceRefresh && cache != null && (cache.expiresAt > now || cache.retryAt > now)) {
             StreamEntry entry = cache.streams.get(def.upstreamId);
             if (entry != null) return entry.url;
         }
@@ -173,8 +215,7 @@ public class NmtvParser extends BaseParser {
         String requestBody = "{\"type\":1,\"size\":100}";
         byte[] encryptedBody = Xxtea.encrypt(
                 requestBody.getBytes("UTF-8"), XXTEA_KEY.getBytes("UTF-8"));
-        String b64Body = android.util.Base64.encodeToString(
-                encryptedBody, android.util.Base64.NO_WRAP);
+        String b64Body = Crypto.base64Encode(encryptedBody);
 
         Map<String, String> headers = new HashMap<>();
         headers.put("User-Agent", resolveUa(userAgent));
@@ -198,7 +239,7 @@ public class NmtvParser extends BaseParser {
                 Object val = envelope.get("data");
                 if (val instanceof String) {
                     byte[] decrypted = Xxtea.decrypt(
-                            android.util.Base64.decode((String) val, android.util.Base64.NO_WRAP),
+                            Crypto.base64Decode((String) val),
                             XXTEA_KEY.getBytes("UTF-8"));
                     envelope = new JSONObject(new String(decrypted, "UTF-8"));
                 }
@@ -206,7 +247,7 @@ public class NmtvParser extends BaseParser {
         } catch (Exception e) {
             try {
                 byte[] decrypted = Xxtea.decrypt(
-                        android.util.Base64.decode(responseText, android.util.Base64.NO_WRAP),
+                        Crypto.base64Decode(responseText),
                         XXTEA_KEY.getBytes("UTF-8"));
                 envelope = new JSONObject(new String(decrypted, "UTF-8"));
             } catch (Exception e2) {

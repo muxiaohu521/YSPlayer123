@@ -26,9 +26,27 @@ import ssl
 import urllib.request
 import urllib.error
 
-VERSION = "1.5.0"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
+
+def _read_app_version():
+    """从 app/build.gradle 的 versionName 读取版本号。
+
+    build.gradle 是 APK 版本号的唯一权威来源（versionCode 也由 versionName 推导）。
+    构建工具此前另写死一份 VERSION，改版本时两处必须同步，容易漂移；
+    改为动态读取后，只需维护 build.gradle 一处。
+    """
+    gradle_path = os.path.join(PROJECT_ROOT, 'app', 'build.gradle')
+    try:
+        with open(gradle_path, 'r', encoding='utf-8') as f:
+            m = re.search(r'versionName\s+["\']([^"\']+)["\']', f.read())
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return "0.0.0"
+
+VERSION = _read_app_version()
 OUTPUT_DIR = os.path.join(PROJECT_ROOT, 'app', 'build', 'outputs', 'apk')
 GRADLEW = os.path.join(PROJECT_ROOT, 'gradlew.bat')
 CACHE_FILE = os.path.join(PROJECT_ROOT, 'scripts', '.build_cache.json')

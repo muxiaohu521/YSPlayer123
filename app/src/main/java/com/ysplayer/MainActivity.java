@@ -328,17 +328,17 @@ public class MainActivity extends AppCompatActivity {
 
         // CCTV      
         allChannelList.add(createChannel("CCTV13 新闻", num++,
-                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001811"),
-                route("央视网网页", "https://tv.cctv.com/live/cctv13/")));
+                route("央视网网页", "https://tv.cctv.com/live/cctv13/"),
+                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001811")));
         allChannelList.add(createChannel("CCTV8 电视剧", num++,
-                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001803"),
-                route("央视网网页", "https://tv.cctv.com/live/cctv8/")));
+                route("央视网网页", "https://tv.cctv.com/live/cctv8/"),
+                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001803")));
         allChannelList.add(createChannel("CCTV6 电影", num++,
-                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600108442"),
-                route("央视网网页", "https://tv.cctv.com/live/cctv6/")));
+                route("央视网网页", "https://tv.cctv.com/live/cctv6/"),
+                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600108442")));
         allChannelList.add(createChannel("CCTV1 综合", num++,
-                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001859"),
-                route("央视网网页", "https://tv.cctv.com/live/cctv1/")));
+                route("央视网网页", "https://tv.cctv.com/live/cctv1/"),
+                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001859")));
         
         // 山东
         allChannelList.add(createChannel("山东卫视", num++,
@@ -436,6 +436,8 @@ public class MainActivity extends AppCompatActivity {
                 route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600190402"))); 
         allChannelList.add(createChannel("四川卫视", num++,
                 route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600002516")));
+        allChannelList.add(createChannel("宁夏卫视", num++,
+                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600190737")));  
         allChannelList.add(createChannel("甘肃卫视", num++,
                 route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600190408")));
         allChannelList.add(createChannel("青海卫视", num++,
@@ -533,17 +535,6 @@ public class MainActivity extends AppCompatActivity {
                 route("看看新闻", "https://live.kankanews.com/huikan/?id=4")));
         allChannelList.add(createChannel("哈哈炫动", num++,
                 route("看看新闻", "https://live.kankanews.com/huikan/?id=9")));
-
-        // 宁夏
-        allChannelList.add(createChannel("宁夏卫视", num++,
-                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600190737"),
-                route("宁夏网络广播电视台", "https://www.nxtv.com.cn/19/19kds/dsp/")));
-        allChannelList.add(createChannel("宁夏公共", num++,
-                route("宁夏网络广播电视台", "https://www.nxtv.com.cn/19/19kds/nxggpd/")));
-        allChannelList.add(createChannel("宁夏文旅", num++,
-                route("宁夏网络广播电视台", "https://www.nxtv.com.cn/19/19kds/nxwlpd/")));
-        allChannelList.add(createChannel("宁夏少儿", num++,
-                route("宁夏网络广播电视台", "https://www.nxtv.com.cn/19/19kds/nxsepd/")));        
 
         // 湖北
         allChannelList.add(createChannel("湖北卫视", num++,
@@ -744,47 +735,47 @@ public class MainActivity extends AppCompatActivity {
 
         // CCTV 
         allChannelList.add(createChannel("CCTV17 农业农村", num++,
-                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001810"),
-                route("央视网网页", "https://tv.cctv.com/live/cctv17/")));
+                route("央视网网页", "https://tv.cctv.com/live/cctv17/"),
+                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001810")));
         allChannelList.add(createChannel("CCTV16 奥林匹克", num++,
-                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600098637"),
-                route("央视网网页", "https://tv.cctv.com/live/cctv16/")));
+                route("央视网网页", "https://tv.cctv.com/live/cctv16/"),
+                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600098637")));
         allChannelList.add(createChannel("CCTV15 音乐", num++,
                 route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001815"),
                 route("央视网网页", "https://tv.cctv.com/live/cctv15/"))); 
         allChannelList.add(createChannel("CCTV14 少儿", num++,
-                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001809"),
-                route("央视网网页", "https://tv.cctv.com/live/cctvchild/")));
+                route("央视网网页", "https://tv.cctv.com/live/cctvchild/"),
+                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001809")));
         allChannelList.add(createChannel("CCTV12 社会与法", num++,
-                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001807"),
-                route("央视网网页", "https://tv.cctv.com/live/cctv12/")));
+                route("央视网网页", "https://tv.cctv.com/live/cctv12/"),
+                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001807")));
         allChannelList.add(createChannel("CCTV11 戏曲", num++,
-                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001806"),
-                route("央视网网页", "https://tv.cctv.com/live/cctv11/")));        
+                route("央视网网页", "https://tv.cctv.com/live/cctv11/"),
+                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001806")));        
         allChannelList.add(createChannel("CCTV10 科教", num++,
-                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001805"),
-                route("央视网网页", "https://tv.cctv.com/live/cctv10/")));
+                route("央视网网页", "https://tv.cctv.com/live/cctv10/"),
+                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001805")));
         allChannelList.add(createChannel("CCTV9 纪录", num++,
-                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600004078"),
-                route("央视网网页", "https://tv.cctv.com/live/cctvjilu/")));
+                route("央视网网页", "https://tv.cctv.com/live/cctvjilu/"),
+                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600004078")));
         allChannelList.add(createChannel("CCTV7 国防军事", num++,
-                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600004092"),
-                route("央视网网页", "https://tv.cctv.com/live/cctv7/")));               
+                route("央视网网页", "https://tv.cctv.com/live/cctv7/"),
+                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600004092")));               
         allChannelList.add(createChannel("CCTV5+ 体育赛事", num++,
-                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001817"),
-                route("央视网网页", "https://tv.cctv.com/live/cctv5plus/")));
+                route("央视网网页", "https://tv.cctv.com/live/cctv5plus/"),
+                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001817")));
         allChannelList.add(createChannel("CCTV5 体育", num++,
-                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001818"),
-                route("央视网网页", "https://tv.cctv.com/live/cctv5/")));
+                route("央视网网页", "https://tv.cctv.com/live/cctv5/"),
+                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001818")));
         allChannelList.add(createChannel("CCTV4 中文国际", num++,
-                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001814"),
-                route("央视网网页", "https://tv.cctv.com/live/cctv4/")));        
+                route("央视网网页", "https://tv.cctv.com/live/cctv4/"),
+                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001814")));        
         allChannelList.add(createChannel("CCTV3 综艺", num++,
-                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001801"),
-                route("央视网网页", "https://tv.cctv.com/live/cctv3/")));        
+                route("央视网网页", "https://tv.cctv.com/live/cctv3/"),
+                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001801")));        
         allChannelList.add(createChannel("CCTV2 财经", num++,
-                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001800"),
-                route("央视网网页", "https://tv.cctv.com/live/cctv2/")));      
+                route("央视网网页", "https://tv.cctv.com/live/cctv2/"),
+                route("央视频网页", "https://www.yangshipin.cn/tv/home?pid=600001800")));      
 
     }
 

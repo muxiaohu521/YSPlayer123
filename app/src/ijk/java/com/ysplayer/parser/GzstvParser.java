@@ -4,6 +4,7 @@ import com.ysplayer.LogUtil;
 
 import org.json.JSONObject;
 
+import java.net.URL;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -22,6 +23,8 @@ public class GzstvParser extends BaseParser {
 
     private static final long TOKEN_REFRESH_MS = 30 * 1000L;
     private static final long TOKEN_HARD_TTL_MS = 2 * 60 * 1000L;
+    // 主动预签间隔：token 硬过期约 2 分钟，提前约 30s 换新（~75%）。
+    private static final long PROACTIVE_REFRESH_MS = 90 * 1000L;
 
     private static final String LOGO_BASE =
             "https://mstatic.gzstv.com/media/streams/images/2021/01/04/";
@@ -78,12 +81,13 @@ public class GzstvParser extends BaseParser {
     }
 
     private static final Map<String, CachedToken> sTokenCache = new ConcurrentHashMap<>();
+    private static LocalHttpProxy sProxy;
 
     @Override
     public String getName() { return "贵州网络广播电视台"; }
 
     @Override
-    public void clearCache() { clearTokenCache(); }
+    public void clearCache() { stopProxy(); clearTokenCache(); }
 
     @Override
     public boolean canParse(String url) { return url != null && url.contains(DOMAIN); }
@@ -115,8 +119,10 @@ public class GzstvParser extends BaseParser {
                     headers.put("Origin", PAGE_ORIGIN);
                     headers.put("Referer", PAGE_ORIGIN + "/tv/" + channel.slug);
 
+                    String localUrl = startProxy(m3u8Url, headers, channel, userAgent);
+
                     LogUtil.i(TAG + ": " + channel.displayName + " -> " + m3u8Url);
-                    callback.onSuccess(new ParseResult(m3u8Url, channel.displayName,
+                    callback.onSuccess(new ParseResult(localUrl, channel.displayName,
                             "HD", headers, null));
 
                 } catch (Exception e) {
@@ -127,6 +133,43 @@ public class GzstvParser extends BaseParser {
         });
     }
 
+    // 清单拉取与分片转发统一下沉到 LocalHttpProxy；token 过期时自动重签。
+    private String startProxy(String m3u8Url, Map<String, String> headers,
+                              final ChannelDef channel, final String userAgent) {
+        stopProxy();
+        try {
+            String host = new URL(m3u8Url).getHost();
+            String base = m3u8Url.substring(0, m3u8Url.lastIndexOf('/') + 1);
+            LocalHttpProxy proxy = new LocalHttpProxy(host, m3u8Url, base, headers);
+            proxy.setManifestUrlRefresher(new LocalHttpProxy.ManifestUrlRefresher() {
+                @Override
+                public String refreshM3u8Url() {
+                    try {
+                        return getSignedStream(channel, userAgent, true);
+                    } catch (Exception e) {
+                        LogUtil.e(TAG + ": re-sign failed", e);
+                        return null;
+                    }
+                }
+            });
+            // 短效 token（硬过期约 2 分钟）主动预签：提前换新，避免分片在到期窗口内 403/hang。
+            proxy.setManifestRefreshIntervalMs(PROACTIVE_REFRESH_MS);
+            proxy.start();
+            sProxy = proxy;
+            return proxy.getLocalUrl();
+        } catch (Exception e) {
+            LogUtil.e(TAG + ": proxy start failed", e);
+            return m3u8Url;
+        }
+    }
+
+    private static void stopProxy() {
+        if (sProxy != null) {
+            sProxy.stop();
+            sProxy = null;
+        }
+    }
+
     private static String extractSlug(String url) {
         Matcher m = Pattern.compile("/tv/(ch\\d+)").matcher(url);
         if (m.find()) return m.group(1);
@@ -134,10 +177,18 @@ public class GzstvParser extends BaseParser {
     }
 
     private static String getSignedStream(ChannelDef channel, String userAgent) throws Exception {
+        return getSignedStream(channel, userAgent, false);
+    }
+
+    /** @param forceRefresh 主动预签时绕过缓存，强制重新拉流换新 token。 */
+    private static String getSignedStream(ChannelDef channel, String userAgent, boolean forceRefresh) throws Exception {
         long now = System.currentTimeMillis();
-        CachedToken cached = sTokenCache.get(channel.ref);
-        if (cached != null && (cached.refreshAt > now || cached.hardExpiresAt > now)) {
-            return cached.url;
+        CachedToken cached = null;
+        if (!forceRefresh) {
+            cached = sTokenCache.get(channel.ref);
+            if (cached != null && (cached.refreshAt > now || cached.hardExpiresAt > now)) {
+                return cached.url;
+            }
         }
 
         String apiUrl = API_ORIGIN + "/v1/tv/" + channel.slug

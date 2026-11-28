@@ -8,6 +8,9 @@ import android.os.HandlerThread;
 
 import androidx.multidex.MultiDex;
 
+import com.ysplayer.parser.AndroidPlatform;
+import com.ysplayer.parser.Platforms;
+
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
@@ -30,7 +33,13 @@ public class App extends Application {
         super.onCreate();
         sInstance = this;
 
+        Platforms.set(new AndroidPlatform());
+
         if (isMainProcess()) {
+            // release 包 LOG_ENABLED=false 时日志全静默；存在标记文件则强制开启，
+            // 供 ADB 直连模拟器/TV 盒子抓日志验证（详见 LogUtil#setForceEnabled）。
+            LogUtil.setForceEnabled(
+                    new File(LogUtil.getLogDirectory(), ".force_log").exists());
             LogUtil.init();
         }
 
@@ -45,7 +54,9 @@ public class App extends Application {
                 + " arch=" + BuildConfig.CPU_ARCH
                 + " buildTime=" + BuildConfig.BUILD_TIME);
 
-        dumpNativeLibs();
+        if (LogUtil.isEnabled()) {
+            dumpNativeLibs();
+        }
 
         mBgThread = new HandlerThread("YSPlayer-GLES-Detect");
         mBgThread.start();
@@ -78,28 +89,33 @@ public class App extends Application {
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             LogUtil.e("APP[" + elapsed() + "] *** SHUTDOWN HOOK *** pid=" + android.os.Process.myPid()
                     + " proc=" + resolveProcessName());
-            dumpNativeLibsStatic();
+            if (LogUtil.isEnabled()) {
+                dumpNativeLibsStatic();
+            }
             LogUtil.flush();
         }, "CrashHook"));
 
         // Heartbeat thread - logs every 3 seconds to track crash timing
-        new Thread(() -> {
-            int count = 0;
-            while (true) {
-                try {
-                    Thread.sleep(3000);
-                    count++;
-                    LogUtil.i("HB[" + elapsed() + "] heartbeat #" + count
-                            + " pid=" + android.os.Process.myPid()
-                            + " proc=" + resolveProcessName()
-                            + " nativeHeap=" + Debug.getNativeHeapAllocatedSize()
-                            + " threads=" + Thread.activeCount());
-                    LogUtil.flush(); // force flush every heartbeat
-                } catch (InterruptedException e) {
-                    break;
+        // 正式版（LOG_ENABLED=false 且无 .force_log 标记）不启动，避免无意义的后台唤醒。
+        if (LogUtil.isEnabled()) {
+            new Thread(() -> {
+                int count = 0;
+                while (true) {
+                    try {
+                        Thread.sleep(3000);
+                        count++;
+                        LogUtil.i("HB[" + elapsed() + "] heartbeat #" + count
+                                + " pid=" + android.os.Process.myPid()
+                                + " proc=" + resolveProcessName()
+                                + " nativeHeap=" + Debug.getNativeHeapAllocatedSize()
+                                + " threads=" + Thread.activeCount());
+                        LogUtil.flush(); // force flush every heartbeat
+                    } catch (InterruptedException e) {
+                        break;
+                    }
                 }
-            }
-        }, "Heartbeat").start();
+            }, "Heartbeat").start();
+        }
     }
 
     private static String elapsed() {
@@ -131,6 +147,7 @@ public class App extends Application {
     }
 
     private static void dumpNativeLibsStatic() {
+        if (!LogUtil.isEnabled()) return;
         try {
             File f = new File("/sdcard/YSPlayerLogs/maps_" + android.os.Process.myPid() + ".txt");
             java.io.InputStream is = new java.io.FileInputStream("/proc/self/maps");

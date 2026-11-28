@@ -1,8 +1,5 @@
 package com.ysplayer.parser;
 
-import android.os.Build;
-import android.util.Base64;
-
 import com.ysplayer.LogUtil;
 
 import org.json.JSONObject;
@@ -20,14 +17,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import javax.net.ssl.SSLSocket;
-import javax.net.ssl.SSLSocketFactory;
 
 /**
  * 广东台荔枝网 (gdtv.cn) 解析器 —— IJK 模式。
@@ -36,8 +31,9 @@ import javax.net.ssl.SSLSocketFactory;
  *   1) getParam 接口取初始化节点（HMAC-SHA256 签名头）
  *   2) 节点尾缀 -1 时经 WebSocket 换取会话节点
  *   3) 频道详情接口先 OPTIONS 预检，再带签名头请求，解析 playUrl.hd
- * 官方流地址为短效签名（约 2 分钟失效），因此通过 LocalHttpProxy 全代理
- * m3u8 + ts 请求，并在入口失效时自动重新取流续签，避免播放中断。
+ * 桌面端接口请求与 WebSocket 换节点均走 BrowserNet 桥接（浏览器 TLS 指纹），
+ * 规避 SunJSSE 指纹被 CDN 拦截；安卓端回退原生 Conscrypt 栈。
+ * 官方流地址为短效签名（约 2 分钟失效），直接返回 CDN 流地址交由统一流代理中转。
  */
 public class GdtvParser extends BaseParser {
 
@@ -49,6 +45,8 @@ public class GdtvParser extends BaseParser {
     private static final String GDTV_SOCKET_HOST = "tcdn-ws.itouchtv.cn";
     private static final int GDTV_SOCKET_PORT = 3800;
     private static final String GDTV_SOCKET_PATH = "/connect";
+    private static final String GDTV_SOCKET_URL =
+            "wss://" + GDTV_SOCKET_HOST + ":" + GDTV_SOCKET_PORT + GDTV_SOCKET_PATH;
     private static final String GDTV_CHANNEL_API = "https://gdtv-api.gdtv.cn/api/tv/v2/tvChannel";
     // 官网 WebAssembly 签名模块里 gdtv-api / tcdn-api 的固定 keyset（非用户凭据）。
     // 密钥嵌入在懒加载的 WASM 模块中，属固定 HMAC 密钥而非轮换签名盐，动态提取复杂度高、
@@ -57,10 +55,13 @@ public class GdtvParser extends BaseParser {
     private static final String GDTV_CA_SECRET = "dfkcY1c3sfuw1Cii9DWj8UO3iQy2hqlDxyvDXd1oVMxwYVDSgeB6phO9eW1dfuwX";
     private static final String GDTV_CLIENT = "WEB_PC";
     private static final int GDTV_TIMEOUT_MS = 20000;
+    // 主动预签间隔：签名约 2 分钟失效，提前约 30s 重新取流换新（~75%）。
+    private static final long PROACTIVE_REFRESH_MS = 90 * 1000L;
     private static final String GDTV_PREFLIGHT_HEADERS =
             "content-type,x-itouchtv-ca-key,x-itouchtv-ca-signature,x-itouchtv-ca-timestamp,x-itouchtv-client,x-itouchtv-device-id";
     // 会话级设备号：进程内复用，避免每次取流换新号
     private static final String GDTV_DEVICE_ID = "WEB_" + UUID.randomUUID().toString();
+    private static LocalHttpProxy sProxy;
 
     private static final Pattern CHANNEL_ID_PAT =
             Pattern.compile("/tvChannelDetail/(\\d+)", Pattern.CASE_INSENSITIVE);
@@ -90,8 +91,6 @@ public class GdtvParser extends BaseParser {
         CHANNEL_NAMES.put("102", "GRTN生活");
     }
 
-    private static final Map<String, LocalHttpProxy> sProxies = new ConcurrentHashMap<>();
-
     @Override
     public String getName() {
         return "荔枝网(广东)";
@@ -99,9 +98,7 @@ public class GdtvParser extends BaseParser {
 
     @Override
     public void clearCache() {
-        for (String key : new ArrayList<>(sProxies.keySet())) {
-            stopProxy(key);
-        }
+        stopProxy();
         LogUtil.i(TAG + ": cache cleared");
     }
 
@@ -122,45 +119,13 @@ public class GdtvParser extends BaseParser {
                         return;
                     }
 
-                    stopProxy(channelId);
-
                     String streamUrl = captureStream(channelId, userAgent);
                     if (streamUrl == null) {
                         callback.onError("广东台：获取播放地址失败");
                         return;
                     }
 
-                    java.net.URL parsed = new java.net.URL(streamUrl);
-                    String cdnHost = parsed.getHost();
-                    String m3u8Base = streamUrl.substring(0, streamUrl.lastIndexOf('/') + 1);
-
                     String ua = resolveUa(userAgent);
-                    Map<String, String> cdnHeaders = new HashMap<>();
-                    cdnHeaders.put("User-Agent", ua);
-                    cdnHeaders.put("Referer", GDTV_ORIGIN + "/");
-                    cdnHeaders.put("Origin", GDTV_ORIGIN);
-                    cdnHeaders.put("Accept", "application/vnd.apple.mpegurl, */*");
-
-                    LocalHttpProxy proxy = new LocalHttpProxy(cdnHost, streamUrl, m3u8Base, cdnHeaders);
-                    proxy.setEntryRefresher(new LocalHttpProxy.EntryRefresher() {
-                        @Override
-                        public String refreshEntryUrl(String expiredUrl) {
-                            LogUtil.w(TAG + ": refreshing stream URL for channel " + channelId);
-                            try {
-                                String newUrl = captureStream(channelId, userAgent);
-                                if (newUrl != null) {
-                                    LogUtil.i(TAG + ": got new stream URL for channel " + channelId);
-                                }
-                                return newUrl;
-                            } catch (Exception e) {
-                                LogUtil.e(TAG + ": refresh failed", e);
-                                return null;
-                            }
-                        }
-                    });
-
-                    int port = proxy.start();
-                    sProxies.put(channelId, proxy);
 
                     String name = CHANNEL_NAMES.containsKey(channelId)
                             ? CHANNEL_NAMES.get(channelId) : ("广东台-" + channelId);
@@ -169,15 +134,14 @@ public class GdtvParser extends BaseParser {
                     outHeaders.put("Referer", GDTV_ORIGIN + "/");
                     outHeaders.put("User-Agent", ua);
 
+                    String localUrl = startProxy(streamUrl, outHeaders, channelId, userAgent);
+
                     List<ParseResult.QualityOption> options = new ArrayList<>();
-                    options.add(new ParseResult.QualityOption(proxy.getLocalUrl(), "HD", 1280, 720));
+                    options.add(new ParseResult.QualityOption(localUrl, "HD", 1280, 720));
 
-                    LogUtil.i(TAG + ": parsed " + name + " via proxy port " + port);
-                    callback.onSuccess(new ParseResult(proxy.getLocalUrl(), name, "HD", outHeaders, options));
+                    LogUtil.i(TAG + ": parsed " + name + " -> " + streamUrl);
+                    callback.onSuccess(new ParseResult(localUrl, name, "HD", outHeaders, options));
 
-                } catch (IOException e) {
-                    LogUtil.e(TAG + ": proxy start failed", e);
-                    callback.onError("广东台代理启动失败: " + e.getMessage());
                 } catch (Exception e) {
                     LogUtil.e(TAG + ": parse failed", e);
                     callback.onError("广东台解析异常: " + e.getMessage());
@@ -186,14 +150,44 @@ public class GdtvParser extends BaseParser {
         });
     }
 
-    private static void stopProxy(String channelId) {
-        LocalHttpProxy old = sProxies.remove(channelId);
-        if (old != null) {
-            old.stop();
+    // ======================== 取流链路 ========================
+
+    // 清单拉取与分片转发统一下沉到 LocalHttpProxy；签名过期（403）时重新取流重签。
+    private String startProxy(String m3u8Url, Map<String, String> headers,
+                              final String channelId, final String userAgent) {
+        stopProxy();
+        try {
+            String host = new URL(m3u8Url).getHost();
+            String base = m3u8Url.substring(0, m3u8Url.lastIndexOf('/') + 1);
+            LocalHttpProxy proxy = new LocalHttpProxy(host, m3u8Url, base, headers);
+            proxy.setManifestUrlRefresher(new LocalHttpProxy.ManifestUrlRefresher() {
+                @Override
+                public String refreshM3u8Url() {
+                    try {
+                        return captureStream(channelId, userAgent);
+                    } catch (Exception e) {
+                        LogUtil.e(TAG + ": re-capture failed", e);
+                        return null;
+                    }
+                }
+            });
+            // 短效签名（约 2 分钟）主动预签：提前重新取流换新，避免分片在到期窗口内 403/hang。
+            proxy.setManifestRefreshIntervalMs(PROACTIVE_REFRESH_MS);
+            proxy.start();
+            sProxy = proxy;
+            return proxy.getLocalUrl();
+        } catch (Exception e) {
+            LogUtil.e(TAG + ": proxy start failed", e);
+            return m3u8Url;
         }
     }
 
-    // ======================== 取流链路 ========================
+    private static void stopProxy() {
+        if (sProxy != null) {
+            sProxy.stop();
+            sProxy = null;
+        }
+    }
 
     private static String extractChannelId(String url) {
         if (url == null) {
@@ -261,7 +255,7 @@ public class GdtvParser extends BaseParser {
         Mac mac = Mac.getInstance("HmacSHA256");
         mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
         byte[] raw = mac.doFinal(data.getBytes(StandardCharsets.UTF_8));
-        return Base64.encodeToString(raw, Base64.NO_WRAP);
+        return Crypto.base64Encode(raw);
     }
 
     private static Map<String, String> signedHeaders(String url) throws Exception {
@@ -288,6 +282,21 @@ public class GdtvParser extends BaseParser {
         headers.put("Origin", GDTV_ORIGIN);
         headers.put("Referer", GDTV_ORIGIN + "/");
 
+        // 桌面端：走浏览器指纹桥接（Node browserless 栈），规避 SunJSSE 指纹被 CDN 拦截；
+        // 安卓端：browserNet() 返回 null，回退原生 HttpFetcher（Conscrypt 栈即浏览器指纹）。
+        BrowserNet bridge = Platforms.get().browserNet();
+        if (bridge != null) {
+            String[] r = bridge.request("GET", url, headers);
+            if (r == null) {
+                throw new Exception("广东台接口请求失败");
+            }
+            int code = Integer.parseInt(r[0]);
+            if (code < 200 || code >= 300) {
+                throw new Exception("广东台接口返回 HTTP " + code);
+            }
+            return new JSONObject(r[1]);
+        }
+
         HttpFetcher.Response resp = HttpFetcher.get(url, headers);
         if (resp.code < 200 || resp.code >= 300) {
             throw new Exception("广东台接口返回 HTTP " + resp.code);
@@ -298,9 +307,26 @@ public class GdtvParser extends BaseParser {
     // ======================== WebSocket 会话节点 ========================
 
     private static String wsExchangeNode(String initialNode, String userAgent) throws Exception {
+        // 桌面端：走浏览器指纹桥接（Node browserless 栈），规避 SunJSSE 指纹被 CDN 拦截；
+        // 安卓端：browserNet() 返回 null，回退原生 SSLSocket（Conscrypt 栈即浏览器指纹）。
+        BrowserNet wsBridge = Platforms.get().browserNet();
+        if (wsBridge != null) {
+            Map<String, String> wsHeaders = new HashMap<>();
+            wsHeaders.put("Origin", GDTV_ORIGIN);
+            wsHeaders.put("User-Agent", resolveUa(userAgent));
+            JSONObject payload = new JSONObject();
+            payload.put("route", "getwsparam");
+            payload.put("message", initialNode);
+            String node = wsBridge.wsExchange(GDTV_SOCKET_URL, wsHeaders, payload.toString());
+            if (node == null || node.isEmpty() || node.length() > 8192) {
+                throw new Exception("广东台返回的会话节点无效");
+            }
+            return node;
+        }
+
         SSLSocket socket = null;
         try {
-            socket = (SSLSocket) SSLSocketFactory.getDefault().createSocket();
+            socket = (SSLSocket) Platforms.get().sslSocketFactory().createSocket();
             configureSni(socket);
             socket.connect(new InetSocketAddress(GDTV_SOCKET_HOST, GDTV_SOCKET_PORT), GDTV_TIMEOUT_MS);
             socket.setSoTimeout(GDTV_TIMEOUT_MS);
@@ -311,7 +337,7 @@ public class GdtvParser extends BaseParser {
 
             byte[] keyBytes = new byte[16];
             new SecureRandom().nextBytes(keyBytes);
-            String wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP);
+            String wsKey = Crypto.base64Encode(keyBytes);
 
             StringBuilder hs = new StringBuilder();
             hs.append("GET ").append(GDTV_SOCKET_PATH).append(" HTTP/1.1\r\n");
@@ -382,22 +408,7 @@ public class GdtvParser extends BaseParser {
     }
 
     private static void configureSni(SSLSocket socket) {
-        try {
-            if (Build.VERSION.SDK_INT >= 24) {
-                javax.net.ssl.SSLParameters params = socket.getSSLParameters();
-                java.util.List<javax.net.ssl.SNIServerName> names = new java.util.ArrayList<>();
-                names.add(new javax.net.ssl.SNIHostName(GDTV_SOCKET_HOST));
-                params.setServerNames(names);
-                socket.setSSLParameters(params);
-            } else {
-                try {
-                    java.lang.reflect.Method m = socket.getClass().getMethod("setHostname", String.class);
-                    m.invoke(socket, GDTV_SOCKET_HOST);
-                } catch (Exception ignored) {
-                }
-            }
-        } catch (Exception ignored) {
-        }
+        Platforms.get().setSni(socket, GDTV_SOCKET_HOST);
     }
 
     private static void wsSendFrame(OutputStream out, int opcode, byte[] payload) throws IOException {
@@ -529,8 +540,8 @@ public class GdtvParser extends BaseParser {
         }
 
         // Step2: 频道详情 URL（node 需 latin1 → base64）
-        String nodeB64 = Base64.encodeToString(
-                node.getBytes(StandardCharsets.ISO_8859_1), Base64.NO_WRAP);
+        String nodeB64 = Crypto.base64Encode(
+                node.getBytes(StandardCharsets.ISO_8859_1));
         String url = GDTV_CHANNEL_API + "/" + channelId
                 + "?tvChannelPk=" + channelId + "&node=" + nodeB64;
 
@@ -539,9 +550,23 @@ public class GdtvParser extends BaseParser {
         preflightHeaders.put("Origin", GDTV_ORIGIN);
         preflightHeaders.put("Access-Control-Request-Method", "GET");
         preflightHeaders.put("Access-Control-Request-Headers", GDTV_PREFLIGHT_HEADERS);
-        HttpFetcher.Response preflight = HttpFetcher.options(url, preflightHeaders);
-        if (preflight.code < 200 || preflight.code >= 300) {
-            throw new Exception("广东台频道预检返回 HTTP " + preflight.code);
+
+        // 桌面端走浏览器指纹桥接（Node browserless 栈），安卓端回退原生 HttpFetcher。
+        BrowserNet preflightBridge = Platforms.get().browserNet();
+        if (preflightBridge != null) {
+            String[] pr = preflightBridge.request("OPTIONS", url, preflightHeaders);
+            if (pr == null) {
+                throw new Exception("广东台频道预检请求失败");
+            }
+            int preflightCode = Integer.parseInt(pr[0]);
+            if (preflightCode < 200 || preflightCode >= 300) {
+                throw new Exception("广东台频道预检返回 HTTP " + preflightCode);
+            }
+        } else {
+            HttpFetcher.Response preflight = HttpFetcher.options(url, preflightHeaders);
+            if (preflight.code < 200 || preflight.code >= 300) {
+                throw new Exception("广东台频道预检返回 HTTP " + preflight.code);
+            }
         }
 
         // Step4: 频道详情

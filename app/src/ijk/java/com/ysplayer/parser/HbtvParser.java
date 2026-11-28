@@ -67,9 +67,7 @@ public class HbtvParser extends BaseParser {
 
     @Override
     public void clearCache() {
-        for (String key : new ArrayList<>(sProxies.keySet())) {
-            stopProxy(key);
-        }
+        stopAllProxies();
         LogUtil.i(TAG + ": cache cleared");
     }
 
@@ -95,7 +93,7 @@ public class HbtvParser extends BaseParser {
                         return;
                     }
 
-                    stopProxy(channelId);
+                    stopAllProxies();
 
                     Session session = new Session(channelId, def[1], userAgent);
                     String streamUrl = session.prepare();
@@ -124,9 +122,10 @@ public class HbtvParser extends BaseParser {
                             return session.fetchManifest(session.getTicket());
                         }
                     });
-                    proxy.setEntryRefresher(new LocalHttpProxy.EntryRefresher() {
+                    // auth_key 短效：清单/分片 403 或拉取失败时，用激活会话重新换票续签。
+                    proxy.setManifestUrlRefresher(new LocalHttpProxy.ManifestUrlRefresher() {
                         @Override
-                        public String refreshEntryUrl(String expiredUrl) {
+                        public String refreshM3u8Url() {
                             LogUtil.w(TAG + ": refreshing stream URL for channel " + channelId);
                             String newUrl = session.renew();
                             if (newUrl != null) {
@@ -171,6 +170,12 @@ public class HbtvParser extends BaseParser {
         Session session = sSessions.remove(channelId);
         if (session != null) {
             session.close();
+        }
+    }
+
+    private static void stopAllProxies() {
+        for (String key : new ArrayList<>(sProxies.keySet())) {
+            stopProxy(key);
         }
     }
 
@@ -260,24 +265,6 @@ public class HbtvParser extends BaseParser {
                 return t;
             }
             LogUtil.e(TAG + ": ticket exchange failed for " + channelId);
-            return null;
-        }
-
-        /** 续签：优先用现有内联 stream 换票，失败则重抓页 + 重激活。 */
-        String renew() {
-            String t = exchangeTicket();
-            if (t != null && isOfficialStreamUrl(t, streamPath)) {
-                ticket = t;
-                return t;
-            }
-            LogUtil.w(TAG + ": renew fallback, re-fetching page for " + channelId);
-            if (fetchPage() && activate()) {
-                t = exchangeTicket();
-                if (t != null && isOfficialStreamUrl(t, streamPath)) {
-                    ticket = t;
-                    return t;
-                }
-            }
             return null;
         }
 
@@ -434,6 +421,24 @@ public class HbtvParser extends BaseParser {
                 LogUtil.e(TAG + ": leech exchange failed: " + e.getMessage());
                 return null;
             }
+        }
+
+        /** 续签：优先用现有内联 stream 换票，失败则重抓页 + 重激活兜底。 */
+        String renew() {
+            String t = exchangeTicket();
+            if (t != null && isOfficialStreamUrl(t, streamPath)) {
+                ticket = t;
+                return t;
+            }
+            LogUtil.w(TAG + ": renew fallback, re-fetching page for " + channelId);
+            if (fetchPage() && activate()) {
+                t = exchangeTicket();
+                if (t != null && isOfficialStreamUrl(t, streamPath)) {
+                    ticket = t;
+                    return t;
+                }
+            }
+            return null;
         }
 
         private byte[] fetchManifest(String url) {

@@ -65,7 +65,7 @@ public class CrosswalkWebEngine implements WebEngine {
         mHardMgr.setCallback(mCallback);
 
         try {
-            XWalkPreferences.setValue(XWalkPreferences.REMOTE_DEBUGGING, BuildConfig.LOG_ENABLED);
+            XWalkPreferences.setValue(XWalkPreferences.REMOTE_DEBUGGING, LogUtil.isEnabled());
 
             Activity activity = null;
             if (mContainer.getContext() instanceof Activity) {
@@ -244,12 +244,14 @@ public class CrosswalkWebEngine implements WebEngine {
             @Override
             public boolean onConsoleMessage(XWalkView view, String message,
                     int lineNumber, String sourceId, ConsoleMessageType messageType) {
-                if (messageType == ConsoleMessageType.ERROR
-                        || messageType == ConsoleMessageType.WARNING) {
+                // 返回 true 阻断内核默认的 logcat 输出；正式版（日志关闭）不产生任何 console 日志。
+                if (LogUtil.isEnabled()
+                        && (messageType == ConsoleMessageType.ERROR
+                        || messageType == ConsoleMessageType.WARNING)) {
                     LogUtil.i(TAG + ": [JS] " + messageType + " " + sourceId
                             + ":" + lineNumber + " " + message);
                 }
-                return super.onConsoleMessage(view, message, lineNumber, sourceId, messageType);
+                return true;
             }
         });
 

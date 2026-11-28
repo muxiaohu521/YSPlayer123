@@ -20,6 +20,8 @@ public class LotustvParser extends BaseParser {
     private static final String ORIGIN = "https://www.lotustv.mo";
     private static final String EMBED_REFERER = "https://cloud.quklive.com/";
     private static final long ENTRY_TTL_MS = 4 * 60 * 1000;
+    private static final int FETCH_CONNECT_TIMEOUT_MS = 8000;
+    private static final int FETCH_READ_TIMEOUT_MS = 10000;
 
     private static final Pattern MEDIA_HOST_PATTERN =
             Pattern.compile("^play-[a-z0-9-]+\\.quklive\\.com$");
@@ -98,9 +100,10 @@ public class LotustvParser extends BaseParser {
 
                     sProxy = new LocalHttpProxy(new java.net.URL(hlsUrl).getHost(),
                             hlsUrl, m3u8Base, cdnHeaders);
-                    sProxy.setEntryRefresher(new LocalHttpProxy.EntryRefresher() {
+                    // auth_key 过期后（清单 403/拉取失败）强制重新解析入口换新。
+                    sProxy.setManifestUrlRefresher(new LocalHttpProxy.ManifestUrlRefresher() {
                         @Override
-                        public String refreshEntryUrl(String expiredUrl) {
+                        public String refreshM3u8Url() {
                             LogUtil.w(TAG + ": refreshing Lotus TV entry URL...");
                             String newUrl = fetchEntryUrl(ua, true);
                             if (newUrl != null) {
@@ -203,7 +206,8 @@ public class LotustvParser extends BaseParser {
             h.put("User-Agent", ua);
             h.put("Referer", referer);
             h.put("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-            HttpFetcher.Response resp = HttpFetcher.get(url, h);
+            HttpFetcher.Response resp = HttpFetcher.get(url, h,
+                    FETCH_CONNECT_TIMEOUT_MS, FETCH_READ_TIMEOUT_MS);
             if (resp.code != 200) return null;
             return resp.bodyAsString();
         } catch (Exception e) {
@@ -289,7 +293,8 @@ public class LotustvParser extends BaseParser {
             h.put("User-Agent", ua);
             h.put("Referer", REFERER);
             h.put("Accept", "application/vnd.apple.mpegurl, */*");
-            HttpFetcher.Response resp = HttpFetcher.get(url, h);
+            HttpFetcher.Response resp = HttpFetcher.get(url, h,
+                    FETCH_CONNECT_TIMEOUT_MS, FETCH_READ_TIMEOUT_MS);
             if (resp.code != 200) return false;
             String text = resp.bodyAsString();
             return text != null && text.toUpperCase().contains("#EXTM3U");

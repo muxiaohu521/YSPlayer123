@@ -1,14 +1,14 @@
 package com.ysplayer.parser;
 
-import android.util.Base64;
-
 import com.ysplayer.LogUtil;
 
 import javax.crypto.Cipher;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -29,6 +29,7 @@ public class SnrtvParser extends BaseParser {
     private static volatile long sCatalogRefreshAt;
     private static volatile long sCatalogHardExpiresAt;
     private static final Object sCatalogLock = new Object();
+    private static final Map<String, LocalHttpProxy> sProxies = new ConcurrentHashMap<>();
 
     @Override
     public String getName() {
@@ -37,6 +38,7 @@ public class SnrtvParser extends BaseParser {
 
     @Override
     public void clearCache() {
+        stopAllProxies();
         sCatalogCache = null;
         sCatalogRefreshAt = 0;
         sCatalogHardExpiresAt = 0;
@@ -59,8 +61,9 @@ public class SnrtvParser extends BaseParser {
                         callback.onError("陕西台URL缺少频道标识");
                         return;
                     }
+                    final String channelKey = key;
 
-                    String m3u8Url = resolveM3u8(key, userAgent);
+                    String m3u8Url = resolveM3u8(channelKey, userAgent);
                     if (m3u8Url == null) {
                         callback.onError("陕西台未找到频道流地址");
                         return;
@@ -69,8 +72,26 @@ public class SnrtvParser extends BaseParser {
                     Map<String, String> headers = new HashMap<>();
                     headers.put("Referer", "http://live.snrtv.com/");
 
-                    LogUtil.i(TAG + ": key=" + key + " -> " + m3u8Url);
-                    callback.onSuccess(new ParseResult(m3u8Url, "陕西", "默认",
+                    // 清单拉取与分片转发统一下沉到 LocalHttpProxy（对齐山西/东北接入模式）
+                    stopAllProxies();
+                    String cdnHost = new java.net.URL(m3u8Url).getHost();
+                    String m3u8Base = m3u8Url.substring(0, m3u8Url.lastIndexOf('/') + 1);
+                    LocalHttpProxy proxy = new LocalHttpProxy(cdnHost, m3u8Url, m3u8Base, headers);
+                    // 被动续签兜底：清单 404（官方随机串换名）时强制重读目录换新地址。
+                    // 地址无短效签名、只有随机串会整体换名，无需按固定间隔主动预签。
+                    proxy.setManifestUrlRefresher(new LocalHttpProxy.ManifestUrlRefresher() {
+                        @Override
+                        public String refreshM3u8Url() {
+                            return refreshM3u8(channelKey, userAgent);
+                        }
+                    });
+                    int port = proxy.start();
+                    sProxies.put(channelKey, proxy);
+                    String localUrl = proxy.getLocalUrl();
+
+                    LogUtil.i(TAG + ": key=" + key + " -> " + m3u8Url
+                            + " via proxy " + localUrl);
+                    callback.onSuccess(new ParseResult(localUrl, "陕西", "默认",
                             headers, null));
                 } catch (Exception e) {
                     LogUtil.e(TAG + ": parse failed", e);
@@ -103,17 +124,39 @@ public class SnrtvParser extends BaseParser {
         return m3u8Url + "?_=" + (System.currentTimeMillis() / 1000L);
     }
 
+    /** 续签：清单 404（随机串换名）时强制重读目录，换当前随机串对应的新地址。 */
+    private static String refreshM3u8(String key, String userAgent) {
+        try {
+            Map<String, String> catalog = getCatalog(userAgent, true);
+            if (catalog == null) return null;
+            String m3u8Url = catalog.get(key);
+            if (m3u8Url == null) {
+                LogUtil.e(TAG + ": key=" + key + " 不在频道目录中");
+                return null;
+            }
+            return m3u8Url + "?_=" + (System.currentTimeMillis() / 1000L);
+        } catch (Exception e) {
+            LogUtil.w(TAG + ": refresh failed: " + e.getMessage());
+            return null;
+        }
+    }
+
     private static Map<String, String> getCatalog(String userAgent) {
+        return getCatalog(userAgent, false);
+    }
+
+    /** @param forceRefresh 续签时绕过缓存，强制重读频道目录（随机串换名后旧地址 404）。 */
+    private static Map<String, String> getCatalog(String userAgent, boolean forceRefresh) {
         long now = System.currentTimeMillis();
 
         Map<String, String> hit = sCatalogCache;
-        if (hit != null && now < sCatalogRefreshAt) {
+        if (!forceRefresh && hit != null && now < sCatalogRefreshAt) {
             return hit;
         }
 
         synchronized (sCatalogLock) {
             hit = sCatalogCache;
-            if (hit != null && now < sCatalogRefreshAt) {
+            if (!forceRefresh && hit != null && now < sCatalogRefreshAt) {
                 return hit;
             }
 
@@ -170,7 +213,7 @@ public class SnrtvParser extends BaseParser {
 
         byte[] keyBytes = sTv.substring(0, 16).getBytes("UTF-8");
         byte[] ivBytes = sRadio.substring(0, 16).getBytes("UTF-8");
-        byte[] encrypted = Base64.decode(sTv.substring(16), Base64.DEFAULT);
+        byte[] encrypted = Crypto.base64Decode(sTv.substring(16));
 
         SecretKeySpec keySpec = new SecretKeySpec(keyBytes, "AES");
         IvParameterSpec ivSpec = new IvParameterSpec(ivBytes);
@@ -212,5 +255,18 @@ public class SnrtvParser extends BaseParser {
             throw new Exception("频道目录中没有可用频道");
         }
         return urls;
+    }
+
+    private static void stopProxy(String key) {
+        LocalHttpProxy old = sProxies.remove(key);
+        if (old != null) {
+            old.stop();
+        }
+    }
+
+    private static void stopAllProxies() {
+        for (String k : new ArrayList<>(sProxies.keySet())) {
+            stopProxy(k);
+        }
     }
 }

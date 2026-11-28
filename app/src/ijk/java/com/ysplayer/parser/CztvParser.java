@@ -5,8 +5,10 @@ import com.ysplayer.LogUtil;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.net.URL;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
@@ -21,8 +23,15 @@ public class CztvParser extends BaseParser {
 
     private static final String PLAY_INFO_URL =
             "https://zlive-das.cztv.com/zapp/live/tv/channel/playInfo";
-    // 【测试】硬编码兜底值已注释：抓取失败时盐为 null，签名直接失效以便暴露问题。
-    // private static final String AUTH_SALT = "CHWr9VybUeBZE1VB";
+    // 官网前端 JS 硬编码的签名盐（directSeedingTV chunk 明文出现）。
+    // 作为内置兜底默认值，冷启动无需等待网络即可签名，保证秒出画面。
+    private static final String AUTH_SALT = "CHWr9VybUeBZE1VB";
+    // 持久化键：官网改盐后，云端抓取到的新盐落盘，下次冷启动直接复用，避免再走一次失败。
+    private static final String AUTH_SALT_PERSIST_KEY = "cztv.auth_salt";
+
+    private static final String FETCH_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            + "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
     private static final String[] QUALITY_PREFERENCE = {"720P", "1080P"};
     private static final Pattern CHANNEL_ID_PATTERN = Pattern.compile("/liveTV/(\\d+)");
@@ -37,10 +46,11 @@ public class CztvParser extends BaseParser {
     private static final Pattern SALT_PAT =
             Pattern.compile("-0-0-([A-Za-z0-9]{10,32})");
 
-    private static volatile String sAuthSalt = null;              // 当前生效盐（仅自动抓取成功后更新；测试期无硬编码兜底）
+    private static volatile String sAuthSalt = loadAuthSalt();    // 当前生效盐（持久化值优先，兜底内置硬编码）
     private static volatile long sAuthSaltCheckedAt = 0L;         // 上次抓取盐的时间戳
     private static volatile FutureTask<String> sSaltRefreshTask = null; // 并发去重：进行中的抓取
     private static final Object sSaltLock = new Object();
+    private static LocalHttpProxy sProxy;
 
     @Override
     public String getName() {
@@ -49,6 +59,7 @@ public class CztvParser extends BaseParser {
 
     @Override
     public void clearCache() {
+        stopProxy();
         synchronized (sSaltLock) {
             sAuthSaltCheckedAt = 0;
             sSaltRefreshTask = null;
@@ -72,6 +83,7 @@ public class CztvParser extends BaseParser {
                         callback.onError("无法从URL提取浙江频道ID: " + url);
                         return;
                     }
+                    final String cid = channelId;
                     LogUtil.d(TAG + ": channelId=" + channelId);
 
                     // 并行刷新签名盐（与 playInfo 请求重叠，降低首次解析延迟）
@@ -92,12 +104,14 @@ public class CztvParser extends BaseParser {
                     playHeaders.put("Origin", "https://www.cztv.com");
                     playHeaders.put("Referer", "https://www.cztv.com/");
 
+                    String localUrl = startProxy(playInfo.m3u8Url, playHeaders, cid, userAgent);
+
                     List<ParseResult.QualityOption> options = new ArrayList<>();
-                    options.add(new ParseResult.QualityOption(playInfo.m3u8Url, quality, 1280, 720));
+                    options.add(new ParseResult.QualityOption(localUrl, quality, 1280, 720));
 
                     LogUtil.i(TAG + ": " + url + " -> " + channelName + " (" + quality + ")");
 
-                    callback.onSuccess(new ParseResult(playInfo.m3u8Url, channelName, quality,
+                    callback.onSuccess(new ParseResult(localUrl, channelName, quality,
                             playHeaders, options));
 
                 } catch (Exception e) {
@@ -106,6 +120,37 @@ public class CztvParser extends BaseParser {
                 }
             }
         });
+    }
+
+    // 清单拉取与分片转发统一下沉到 LocalHttpProxy；签名过期（403）时重新走 playInfo 重签。
+    private String startProxy(String m3u8Url, Map<String, String> headers,
+                              final String channelId, final String userAgent) {
+        stopProxy();
+        try {
+            String host = new URL(m3u8Url).getHost();
+            String base = m3u8Url.substring(0, m3u8Url.lastIndexOf('/') + 1);
+            LocalHttpProxy proxy = new LocalHttpProxy(host, m3u8Url, base, headers);
+            proxy.setManifestUrlRefresher(new LocalHttpProxy.ManifestUrlRefresher() {
+                @Override
+                public String refreshM3u8Url() {
+                    PlayInfoResult r = fetchPlayInfo(channelId, userAgent);
+                    return r != null ? r.m3u8Url : null;
+                }
+            });
+            proxy.start();
+            sProxy = proxy;
+            return proxy.getLocalUrl();
+        } catch (Exception e) {
+            LogUtil.e(TAG + ": proxy start failed", e);
+            return m3u8Url;
+        }
+    }
+
+    private static void stopProxy() {
+        if (sProxy != null) {
+            sProxy.stop();
+            sProxy = null;
+        }
     }
 
     private static String extractChannelId(String url) {
@@ -220,7 +265,10 @@ public class CztvParser extends BaseParser {
      */
     private static String httpGetText(String url) {
         try {
-            HttpFetcher.Response resp = HttpFetcher.get(url, null);
+            Map<String, String> h = new HashMap<>();
+            h.put("User-Agent", FETCH_UA);
+            h.put("Referer", "https://www.cztv.com/");
+            HttpFetcher.Response resp = HttpFetcher.get(url, h);
             if (resp.code == 200) return resp.bodyAsString();
         } catch (Exception ignored) {
         }
@@ -275,8 +323,13 @@ public class CztvParser extends BaseParser {
                 public String call() {
                     String fetched = fetchAuthSalt();
                     if (fetched != null) {
-                        sAuthSalt = fetched;
-                        LogUtil.i(TAG + ": auth salt refreshed from cloud");
+                        if (!fetched.equals(sAuthSalt)) {
+                            sAuthSalt = fetched;
+                            persistAuthSalt(fetched);
+                            LogUtil.i(TAG + ": auth salt refreshed from cloud and persisted");
+                        } else {
+                            LogUtil.i(TAG + ": auth salt unchanged");
+                        }
                     } else {
                         LogUtil.w(TAG + ": auth salt fetch failed, keep current value");
                     }
@@ -292,15 +345,30 @@ public class CztvParser extends BaseParser {
 
     /**
      * 等待盐就绪（含冷却期与并发去重）。解析运行在线程池，允许短暂阻塞。
+     * 冷启动时 sAuthSalt 已由持久化值/内置硬编码填充，永不返回 null，直接秒出。
      */
     private static String getAuthSalt() {
-        FutureTask<String> task = ensureAuthSaltAsync();
-        if (task != null) {
-            try {
-                return task.get();
-            } catch (Exception ignored) {
-            }
-        }
         return sAuthSalt;
+    }
+
+    /** 冷启动加载盐：优先持久化的历史成功值，否则回退内置硬编码。 */
+    private static String loadAuthSalt() {
+        try {
+            String persisted = Platforms.get().readPersistedText(AUTH_SALT_PERSIST_KEY);
+            if (persisted != null && !persisted.isEmpty()) {
+                LogUtil.i(TAG + ": auth salt loaded from persisted state");
+                return persisted;
+            }
+        } catch (Exception ignored) {
+        }
+        return AUTH_SALT;
+    }
+
+    /** 云端抓到新盐后落盘，供下次冷启动直接复用（失败静默忽略）。 */
+    private static void persistAuthSalt(String salt) {
+        try {
+            Platforms.get().writePersistedText(AUTH_SALT_PERSIST_KEY, salt);
+        } catch (Exception ignored) {
+        }
     }
 }

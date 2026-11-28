@@ -39,7 +39,11 @@ public class KankanewsParser extends BaseParser {
             "https://kapi.kankanews.com/content/pc/tv/programs";
     private static final String PROGRAM_DETAIL_URL =
             "https://kapi.kankanews.com/content/pc/tv/program/detail";
-    // private static final String SIGN_SALT = "28c8edde3d61a0411511d3b1866f0636";
+    // 官网前端 JS 硬编码的签名盐（app.<version>.js 明文出现）。
+    // 作为内置兜底默认值，冷启动无需等待网络即可签名，保证秒出画面。
+    private static final String SIGN_SALT = "28c8edde3d61a0411511d3b1866f0636";
+    // 持久化键：官网改盐后，云端抓取到的新盐落盘，下次冷启动直接复用。
+    private static final String SIGN_SALT_PERSIST_KEY = "kankanews.sign_salt";
     private static final String APP_VERSION = "2.45.2";
     private static final String API_VERSION = "v1";
     // 签名盐云端抓取：首页 HTML -> app.<version>.js，盐以 +="<32位hex>" 形式出现
@@ -112,17 +116,15 @@ public class KankanewsParser extends BaseParser {
     private static PublicKey sPublicKey;
     private static String sDeviceUuid;
 
-    // 签名盐运行时状态：仅自动抓取成功后更新，测试期无硬编码兜底
-    private static volatile String sSignSalt = null;
+    // 签名盐运行时状态：持久化值优先，兜底内置硬编码；后台云端抓取成功后自动更新并落盘
+    private static volatile String sSignSalt = loadSignSalt();
     private static volatile long sSignSaltCheckedAt = 0L;
     private static volatile FutureTask<String> sSignSaltRefreshTask = null;
     private static final Object sSignSaltLock = new Object();
 
     @Override public String getName() { return "看看新闻(SMG)"; }
     @Override public void clearCache() {
-        for (String id : new ArrayList<>(sProxies.keySet())) {
-            stopProxy(id);
-        }
+        stopAllProxies();
         sDetailCache.clear();
         synchronized (sSignSaltLock) {
             sSignSaltCheckedAt = 0;
@@ -144,7 +146,7 @@ public class KankanewsParser extends BaseParser {
                         LogUtil.i(TAG + ": channel not recognized, defaulting to " + def.name);
                     }
 
-                    stopProxy(def.id);
+                    stopAllProxies();
 
                     String streamUrl = getStreamUrl(def, userAgent, false);
                     if (streamUrl == null) {
@@ -172,26 +174,34 @@ public class KankanewsParser extends BaseParser {
                     String m3u8Base = mediaUrl.substring(0,
                             mediaUrl.lastIndexOf('/') + 1);
 
-                    final ChannelDef finalDef = def;
                     LocalHttpProxy proxy = new LocalHttpProxy(cdnHost, mediaUrl,
                             m3u8Base, cdnHeaders);
-                    proxy.setEntryRefresher(new LocalHttpProxy.EntryRefresher() {
+                    // 一次性 token 短效（limit_time 约 180s）：注入续签回调（重拉详情换新 token）
+                    // 并开启主动定时续签（150s），在 token 到期前提前换新，避免到期后恒定 403。
+                    final ChannelDef finalDef = def;
+                    proxy.setManifestUrlRefresher(new LocalHttpProxy.ManifestUrlRefresher() {
                         @Override
-                        public String refreshEntryUrl(String expiredUrl) {
+                        public String refreshM3u8Url() {
                             LogUtil.w(TAG + ": refreshing SMG stream URL for "
                                     + finalDef.name);
-                            String newUrl = getStreamUrl(finalDef, userAgent, true);
-                            if (newUrl != null) {
-                                String newMedia = resolveMediaPlaylist(newUrl, cdnHeaders);
-                                if (newMedia != null) {
-                                    newUrl = newMedia;
+                            try {
+                                String newUrl = getStreamUrl(finalDef, userAgent, true);
+                                if (newUrl != null) {
+                                    String newMedia = resolveMediaPlaylist(newUrl, cdnHeaders);
+                                    if (newMedia != null) {
+                                        newUrl = newMedia;
+                                    }
+                                    LogUtil.i(TAG + ": got new SMG URL for "
+                                            + finalDef.name);
                                 }
-                                LogUtil.i(TAG + ": got new SMG URL for "
-                                        + finalDef.name);
+                                return newUrl;
+                            } catch (ChannelUnavailableError e) {
+                                LogUtil.w(TAG + ": refresh unavailable: " + e.getMessage());
+                                return null;
                             }
-                            return newUrl;
                         }
                     });
+                    proxy.setManifestRefreshIntervalMs(DEFAULT_REFRESH_MS);
 
                     int port = proxy.start();
                     sProxies.put(def.id, proxy);
@@ -208,6 +218,9 @@ public class KankanewsParser extends BaseParser {
                     callback.onSuccess(new ParseResult(proxy.getLocalUrl(),
                             def.name, "720P", outHeaders, options));
 
+                } catch (ChannelUnavailableError e) {
+                    LogUtil.w(TAG + ": " + e.getMessage());
+                    callback.onError(e.getMessage());
                 } catch (IOException e) {
                     LogUtil.e(TAG + ": proxy start failed", e);
                     callback.onError("看看新闻代理启动失败: " + e.getMessage());
@@ -223,6 +236,12 @@ public class KankanewsParser extends BaseParser {
         LocalHttpProxy old = sProxies.remove(channelId);
         if (old != null) {
             old.stop();
+        }
+    }
+
+    private static void stopAllProxies() {
+        for (String id : new ArrayList<>(sProxies.keySet())) {
+            stopProxy(id);
         }
     }
 
@@ -287,7 +306,8 @@ public class KankanewsParser extends BaseParser {
     }
 
     private static String getStreamUrl(ChannelDef def, String userAgent,
-                                        boolean forceRefresh) {
+                                        boolean forceRefresh)
+            throws ChannelUnavailableError {
         long now = System.currentTimeMillis();
 
         if (!forceRefresh) {
@@ -303,11 +323,11 @@ public class KankanewsParser extends BaseParser {
             sDetailCache.put(def.id, fresh);
             return fresh.streamUrl;
         } catch (ChannelUnavailableError e) {
-            // 官网明确停供（版权屏蔽/无当前节目/无地址）时不能沿用旧 token，直接失败；
-            // 只有临时网络故障才允许复用尚有效的缓存。
+            // 官网明确停供（版权屏蔽/无当前节目/无地址）时不能沿用旧 token，
+            // 直接向上抛出明确错误，由 parse 层透传给前端提示用户。
             LogUtil.w(TAG + ": " + def.name + " unavailable: " + e.getMessage());
             sDetailCache.remove(def.id);
-            return null;
+            throw e;
         } catch (Exception e) {
             LogUtil.w(TAG + ": " + def.name + " fetch failed: " + e.getMessage());
             if (!forceRefresh) {
@@ -520,8 +540,13 @@ public class KankanewsParser extends BaseParser {
                 public String call() {
                     String fetched = fetchSignSalt();
                     if (fetched != null) {
-                        sSignSalt = fetched;
-                        LogUtil.i(TAG + ": sign salt refreshed from cloud");
+                        if (!fetched.equals(sSignSalt)) {
+                            sSignSalt = fetched;
+                            persistSignSalt(fetched);
+                            LogUtil.i(TAG + ": sign salt refreshed from cloud and persisted");
+                        } else {
+                            LogUtil.i(TAG + ": sign salt unchanged");
+                        }
                     } else {
                         LogUtil.w(TAG + ": sign salt fetch failed, keep current value");
                     }
@@ -537,16 +562,31 @@ public class KankanewsParser extends BaseParser {
 
     /**
      * 等待盐就绪（含冷却期与并发去重）。解析运行在线程池，允许短暂阻塞。
+     * 冷启动时 sSignSalt 已由持久化值/内置硬编码填充，永不返回 null，直接秒出。
      */
     private static String getSignSalt() {
-        FutureTask<String> task = ensureSignSaltAsync();
-        if (task != null) {
-            try {
-                return task.get();
-            } catch (Exception ignored) {
-            }
-        }
         return sSignSalt;
+    }
+
+    /** 冷启动加载盐：优先持久化的历史成功值，否则回退内置硬编码。 */
+    private static String loadSignSalt() {
+        try {
+            String persisted = Platforms.get().readPersistedText(SIGN_SALT_PERSIST_KEY);
+            if (persisted != null && !persisted.isEmpty()) {
+                LogUtil.i(TAG + ": sign salt loaded from persisted state");
+                return persisted;
+            }
+        } catch (Exception ignored) {
+        }
+        return SIGN_SALT;
+    }
+
+    /** 云端抓到新盐后落盘，供下次冷启动直接复用（失败静默忽略）。 */
+    private static void persistSignSalt(String salt) {
+        try {
+            Platforms.get().writePersistedText(SIGN_SALT_PERSIST_KEY, salt);
+        } catch (Exception ignored) {
+        }
     }
 
     private static Map<String, String> buildSignedHeaders(String key, String value,
@@ -628,7 +668,7 @@ public class KankanewsParser extends BaseParser {
             String[] parts = token.split("\\.");
             if (parts.length < 2) return 0;
             String payload = new String(
-                    android.util.Base64.decode(parts[1], android.util.Base64.URL_SAFE),
+                    Crypto.base64UrlDecode(parts[1]),
                     "UTF-8");
             JSONObject jwt = new JSONObject(payload);
             long exp = jwt.optLong("exp", 0);
@@ -659,7 +699,7 @@ public class KankanewsParser extends BaseParser {
         PublicKey key = getPublicKey();
         int blockSize = 128;
 
-        byte[] data = android.util.Base64.decode(encrypted, android.util.Base64.NO_WRAP);
+        byte[] data = Crypto.base64Decode(encrypted);
         if (data.length == 0 || data.length % blockSize != 0) {
             throw new Exception("encrypted data block alignment error");
         }
@@ -711,7 +751,7 @@ public class KankanewsParser extends BaseParser {
                 .replace("-----BEGIN PUBLIC KEY-----", "")
                 .replace("-----END PUBLIC KEY-----", "")
                 .replaceAll("\\s", "");
-        byte[] keyBytes = android.util.Base64.decode(pem, android.util.Base64.NO_WRAP);
+        byte[] keyBytes = Crypto.base64Decode(pem);
         X509EncodedKeySpec spec = new X509EncodedKeySpec(keyBytes);
         KeyFactory kf = KeyFactory.getInstance("RSA");
         sPublicKey = kf.generatePublic(spec);

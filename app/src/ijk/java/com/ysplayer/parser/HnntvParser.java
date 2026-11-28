@@ -5,6 +5,7 @@ import com.ysplayer.LogUtil;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -66,10 +67,11 @@ public class HnntvParser extends BaseParser {
 
     private static final Map<String, StreamCache> sCache = new HashMap<>();
     private static final Map<String, Object> sLocks = new HashMap<>();
+    private static LocalHttpProxy sProxy;
 
     @Override public String getName() { return "海南网络广播电视台"; }
 
-    @Override public void clearCache() { sCache.clear(); }
+    @Override public void clearCache() { stopProxy(); sCache.clear(); }
 
     @Override public boolean canParse(String url) { return url != null && url.contains(DOMAIN); }
 
@@ -97,17 +99,50 @@ public class HnntvParser extends BaseParser {
                     headers.put("Referer", "https://www.hnntv.cn/");
                     headers.put("Origin", "https://www.hnntv.cn");
 
+                    final ChannelDef targetDef = def;
+                    String localUrl = startProxy(streamUrl, headers, targetDef, userAgent);
+
                     List<ParseResult.QualityOption> options = new ArrayList<>();
-                    options.add(new ParseResult.QualityOption(streamUrl, "720P", 1280, 720));
+                    options.add(new ParseResult.QualityOption(localUrl, "720P", 1280, 720));
 
                     LogUtil.i(TAG + ": parsed channelId=" + channelId + " -> " + def.name);
-                    callback.onSuccess(new ParseResult(streamUrl, def.name, "720P", headers, options));
+                    callback.onSuccess(new ParseResult(localUrl, def.name, "720P", headers, options));
                 } catch (Exception e) {
                     LogUtil.e(TAG + ": parse failed", e);
                     callback.onError("海南台解析异常: " + e.getMessage());
                 }
             }
         });
+    }
+
+    // 清单拉取与分片转发统一下沉到 LocalHttpProxy；签名过期（403）时重新签名续签。
+    private String startProxy(String m3u8Url, Map<String, String> headers,
+                              final ChannelDef def, final String userAgent) {
+        stopProxy();
+        try {
+            String host = new URL(m3u8Url).getHost();
+            String base = m3u8Url.substring(0, m3u8Url.lastIndexOf('/') + 1);
+            LocalHttpProxy proxy = new LocalHttpProxy(host, m3u8Url, base, headers);
+            proxy.setManifestUrlRefresher(new LocalHttpProxy.ManifestUrlRefresher() {
+                @Override
+                public String refreshM3u8Url() {
+                    return getSignedStream(def, userAgent);
+                }
+            });
+            proxy.start();
+            sProxy = proxy;
+            return proxy.getLocalUrl();
+        } catch (Exception e) {
+            LogUtil.e(TAG + ": proxy start failed", e);
+            return m3u8Url;
+        }
+    }
+
+    private static void stopProxy() {
+        if (sProxy != null) {
+            sProxy.stop();
+            sProxy = null;
+        }
     }
 
     private String getSignedStream(ChannelDef def, String userAgent) {

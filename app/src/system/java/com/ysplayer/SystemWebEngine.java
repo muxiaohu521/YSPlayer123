@@ -76,7 +76,7 @@ public class SystemWebEngine extends HardBaseEngine {
         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
 
-        if (BuildConfig.LOG_ENABLED) {
+        if (LogUtil.isEnabled()) {
             WebView.setWebContentsDebuggingEnabled(true);
         }
 

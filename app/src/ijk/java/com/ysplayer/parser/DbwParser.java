@@ -56,9 +56,7 @@ public class DbwParser extends BaseParser {
 
     @Override
     public void clearCache() {
-        for (String key : new ArrayList<>(sProxies.keySet())) {
-            stopProxy(key);
-        }
+        stopAllProxies();
         LogUtil.i(TAG + ": cache cleared");
     }
 
@@ -81,8 +79,8 @@ public class DbwParser extends BaseParser {
                         return;
                     }
 
-                    // 同一频道复用/重建代理，避免重复起端口
-                    stopProxy(slug);
+                    // 切频道/线路时先清空全部旧代理，再为当前频道建新代理，避免旧端口/线程/上游连接残留。
+                    stopAllProxies();
 
                     Map<String, String> cdnHeaders = new HashMap<>();
                     cdnHeaders.put("Referer", "https://www.dbw.cn/");
@@ -125,6 +123,12 @@ public class DbwParser extends BaseParser {
         LocalHttpProxy old = sProxies.remove(key);
         if (old != null) {
             old.stop();
+        }
+    }
+
+    private static void stopAllProxies() {
+        for (String k : new ArrayList<>(sProxies.keySet())) {
+            stopProxy(k);
         }
     }
 

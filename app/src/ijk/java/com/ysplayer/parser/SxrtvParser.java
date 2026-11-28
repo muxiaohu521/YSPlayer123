@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TimeZone;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 山西广播电视台解析器。
@@ -80,9 +81,14 @@ public class SxrtvParser extends BaseParser {
 
     private static volatile InfoCache sInfoCache;
     private static final Map<String, StreamCache> sStreamCache = new HashMap<>();
+    private static final Map<String, LocalHttpProxy> sProxies = new ConcurrentHashMap<>();
 
     @Override public String getName() { return "山西网络广播电视台"; }
-    @Override public void clearCache() { sInfoCache = null; sStreamCache.clear(); }
+    @Override public void clearCache() {
+        stopAllProxies();
+        sInfoCache = null;
+        sStreamCache.clear();
+    }
     @Override public boolean canParse(String url) { return url != null && url.contains(DOMAIN); }
 
     @Override
@@ -96,8 +102,9 @@ public class SxrtvParser extends BaseParser {
                         def = PROVINCE_CHANNELS[0];
                         LogUtil.i(TAG + ": channel not recognized, defaulting to " + def.name);
                     }
+                    final ChannelDef targetDef = def;
 
-                    String streamUrl = getProvinceStreamUrl(def, userAgent);
+                    String streamUrl = getProvinceStreamUrl(targetDef, userAgent);
                     if (streamUrl == null) {
                         callback.onError("山西台未找到可用直播流");
                         return;
@@ -108,11 +115,31 @@ public class SxrtvParser extends BaseParser {
                     headers.put("Referer", "https://www.sxrtv.com/tv/index.shtml");
                     headers.put("Origin", "https://www.sxrtv.com");
 
-                    List<ParseResult.QualityOption> options = new ArrayList<>();
-                    options.add(new ParseResult.QualityOption(streamUrl, "720P", 1280, 720));
+                    // 清单拉取与分片转发统一下沉到 LocalHttpProxy（对齐莲花/湖北接入模式）
+                    stopAllProxies();
+                    String cdnHost = new java.net.URL(streamUrl).getHost();
+                    String m3u8Base = streamUrl.substring(0, streamUrl.lastIndexOf('/') + 1);
+                    LocalHttpProxy proxy = new LocalHttpProxy(cdnHost, streamUrl, m3u8Base, headers);
+                    // 被动续签兜底：清单失败（跨零点键失效 400 / info.json 主机轮换）时
+                    // 强制重拉 info.json 并按当前时间重算当日键。当日键无短效 token 签名，
+                    // 只认当天、零点一过旧键即失效，无需按固定间隔主动预签。
+                    proxy.setManifestUrlRefresher(new LocalHttpProxy.ManifestUrlRefresher() {
+                        @Override
+                        public String refreshM3u8Url() {
+                            String fresh = getProvinceStreamUrl(targetDef, userAgent, true);
+                            return (fresh == null || fresh.isEmpty()) ? null : fresh;
+                        }
+                    });
+                    int port = proxy.start();
+                    sProxies.put(targetDef.channelCode, proxy);
+                    String localUrl = proxy.getLocalUrl();
+                    LogUtil.i(TAG + ": proxy started on port " + port + " for " + targetDef.name);
 
-                    LogUtil.i(TAG + ": parsed -> " + def.name);
-                    callback.onSuccess(new ParseResult(streamUrl, def.name, "720P", headers, options));
+                    List<ParseResult.QualityOption> options = new ArrayList<>();
+                    options.add(new ParseResult.QualityOption(localUrl, "720P", 1280, 720));
+
+                    LogUtil.i(TAG + ": parsed -> " + targetDef.name);
+                    callback.onSuccess(new ParseResult(localUrl, targetDef.name, "720P", headers, options));
                 } catch (Exception e) {
                     LogUtil.e(TAG + ": parse failed", e);
                     callback.onError("山西台解析异常: " + e.getMessage());
@@ -134,11 +161,19 @@ public class SxrtvParser extends BaseParser {
     }
 
     private String getProvinceStreamUrl(ChannelDef def, String userAgent) {
+        return getProvinceStreamUrl(def, userAgent, false);
+    }
+
+    /** @param forceRefresh 续签时绕过缓存，强制重拉 info.json 并按当前时间重算当日键。 */
+    private String getProvinceStreamUrl(ChannelDef def, String userAgent, boolean forceRefresh) {
         long now = System.currentTimeMillis();
+        if (forceRefresh) {
+            sStreamCache.remove(def.channelCode);
+        }
         StreamCache sc = sStreamCache.get(def.channelCode);
         if (sc != null && sc.expiresAt > now) return sc.url;
 
-        InfoCache info = ensureInfo(userAgent);
+        InfoCache info = ensureInfo(userAgent, forceRefresh);
         if (info == null) {
             if (sc != null) return sc.url;
             return null;
@@ -164,9 +199,13 @@ public class SxrtvParser extends BaseParser {
     }
 
     private InfoCache ensureInfo(String userAgent) {
+        return ensureInfo(userAgent, false);
+    }
+
+    private InfoCache ensureInfo(String userAgent, boolean forceRefresh) {
         long now = System.currentTimeMillis();
         InfoCache cache = sInfoCache;
-        if (cache != null && (cache.expiresAt > now || cache.retryAt > now)) {
+        if (!forceRefresh && cache != null && (cache.expiresAt > now || cache.retryAt > now)) {
             return cache;
         }
 
@@ -322,6 +361,19 @@ public class SxrtvParser extends BaseParser {
         String keyRaw = new StringBuilder(Integer.toString(checksum, 36)).reverse().toString()
                 + result.toString();
         return keyRaw.substring(0, channelCode.length());
+    }
+
+    private static void stopProxy(String channelCode) {
+        LocalHttpProxy old = sProxies.remove(channelCode);
+        if (old != null) {
+            old.stop();
+        }
+    }
+
+    private static void stopAllProxies() {
+        for (String key : new ArrayList<>(sProxies.keySet())) {
+            stopProxy(key);
+        }
     }
 
     private static String md5(String input) {

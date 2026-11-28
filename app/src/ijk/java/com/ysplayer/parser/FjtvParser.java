@@ -5,6 +5,7 @@ import com.ysplayer.LogUtil;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.net.URL;
 import java.security.MessageDigest;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -76,12 +77,14 @@ public class FjtvParser extends BaseParser {
     }
 
     private static final Map<String, CachedStream> sCache = new ConcurrentHashMap<>();
+    private static LocalHttpProxy sProxy;
 
     @Override
     public String getName() { return "福建网络广播电视台"; }
 
     @Override
     public void clearCache() {
+        stopProxy();
         sCache.clear();
         LogUtil.d(TAG + ": cache cleared");
     }
@@ -116,8 +119,10 @@ public class FjtvParser extends BaseParser {
                     headers.put("Referer", "https://live.fjtv.net/");
                     headers.put("User-Agent", resolveUa(userAgent));
 
+                    String localUrl = startProxy(m3u8Url, headers, ch, userAgent);
+
                     LogUtil.i(TAG + ": " + ch.displayName + " -> " + m3u8Url);
-                    callback.onSuccess(new ParseResult(m3u8Url, ch.displayName,
+                    callback.onSuccess(new ParseResult(localUrl, ch.displayName,
                             "FHD", headers, null));
 
                 } catch (Exception e) {
@@ -126,6 +131,41 @@ public class FjtvParser extends BaseParser {
                 }
             }
         });
+    }
+
+    // 清单拉取与分片转发统一下沉到 LocalHttpProxy；token 过期时自动重签。
+    private String startProxy(String m3u8Url, Map<String, String> headers,
+                              final ChannelDef ch, final String userAgent) {
+        stopProxy();
+        try {
+            String host = new URL(m3u8Url).getHost();
+            String base = m3u8Url.substring(0, m3u8Url.lastIndexOf('/') + 1);
+            LocalHttpProxy proxy = new LocalHttpProxy(host, m3u8Url, base, headers);
+            proxy.setManifestUrlRefresher(new LocalHttpProxy.ManifestUrlRefresher() {
+                @Override
+                public String refreshM3u8Url() {
+                    try {
+                        return getSignedStream(ch, userAgent);
+                    } catch (Exception e) {
+                        LogUtil.e(TAG + ": re-sign failed", e);
+                        return null;
+                    }
+                }
+            });
+            proxy.start();
+            sProxy = proxy;
+            return proxy.getLocalUrl();
+        } catch (Exception e) {
+            LogUtil.e(TAG + ": proxy start failed", e);
+            return m3u8Url;
+        }
+    }
+
+    private static void stopProxy() {
+        if (sProxy != null) {
+            sProxy.stop();
+            sProxy = null;
+        }
     }
 
     private static String extractPathSegment(String url) {

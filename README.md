@@ -1,4 +1,4 @@
-# YSPlayer 1.5
+# YSPlayer 1.6
 
 ## 项目概述
 
@@ -6,6 +6,7 @@
 
 **核心特点：**
 - **多浏览器内核**：Crosswalk 53、GeckoView 68、X5 (TBS)、System WebView，**构建工具统一环境配置（JDK 11 / AGP 7.4.2 / compileSdk 33）**
+- **统一 Java 解析**：官网频道（央视频/央视网/芒果TV/各省卫视等）的流地址解析由 `com.ysplayer.parser` 共享模块承载，与桌面端 PCLive **逐文件同源**
 - **多线路源切换**：同一频道可配置多个备用网页源
 - **多 UA 切换**：支持安卓/桌面多种 User-Agent 模式
 - **两级设置列表**：右侧纵向一级标签（安卓模式/桌面模式/解码方式/线路选择）+ 左侧纵向二级动态子菜单，左右并列常驻显示，一级聚焦即刷新二级，使用 RecyclerView 实现遥控器双轴导航
@@ -17,7 +18,7 @@
 ## 项目结构
 
 ```
-YSPlayer1.5/
+YSPlayer1.6/
 ├── app/                                 # 应用主模块
 │   ├── build.gradle                     # 应用级构建配置（两 flavor 维度 + CLI 构建任务）
 │   ├── debug.keystore                   # 调试签名密钥
@@ -35,16 +36,19 @@ YSPlayer1.5/
 │       │   │   ├── HardWebViewManager.java # 硬解 WebView 管理器
 │       │   │   ├── DeviceCapability.java   # 设备能力检测（GLES 版本/Vulkan/兼容性校验）
 │       │   │   ├── UserAgentPreset.java    # UA 预设枚举（安卓模式/桌面模式分类）
-│       │   │   ├── LogUtil.java            # 日志工具（BufferedWriter + 日志轮转 + Logcat）
+│       │   │   ├── MgtvChannelManager.java # 芒果TV 频道管理
 │       │   │   ├── WrapAroundLayoutManager.java  # 频道列表循环滚动 LayoutManager
 │       │   │   ├── adapter/
 │       │   │   │   ├── ChannelAdapter.java        # 频道列表 RecyclerView 适配器
 │       │   │   │   ├── SettingGroupAdapter.java   # 一级设置标签 RecyclerView 适配器（纵向）
 │       │   │   │   └── SettingItemAdapter.java    # 二级设置项 RecyclerView 适配器（纵向）
-│       │   │   └── bean/
-│       │   │       ├── ChannelInfo.java       # 频道数据模型（含多线路 Route 内部类）
-│       │   │       ├── SettingGroup.java      # 一级设置组数据模型
-│       │   │       └── SettingItemInfo.java   # 二级设置项数据模型
+│       │   │   ├── bean/
+│       │   │   │   ├── ChannelInfo.java       # 频道数据模型（含多线路 Route 内部类）
+│       │   │   │   ├── MgtvChannel.java       # 芒果TV 频道数据模型
+│       │   │   │   ├── SettingGroup.java      # 一级设置组数据模型
+│       │   │   │   └── SettingItemInfo.java   # 二级设置项数据模型
+│       │   │   └── parser/
+│       │   │       └── AndroidPlatform.java   # 安卓平台实现（Conscrypt 标准取流，与桌面端共用同一取流基类）
 │       │   └── res/                     # 资源文件
 │       │       ├── drawable/            # 可绘制资源（背景、按钮样式）
 │       │       ├── layout/             # 布局文件
@@ -71,8 +75,24 @@ YSPlayer1.5/
 │       │   └── java/com/ysplayer/
 │       │       ├── EngineFactory.java
 │       │       └── GeckoWebEngine.java
-│       ├── ijk/                         # IJK Player 公共源码
-│       │   └── java/com/ysplayer/       # 解码器、Parser、外部播放器
+│       ├── ijk/                         # ★ 共享 Java 解析模块（与桌面端 PCLive 逐文件同源）
+│       │   └── java/com/ysplayer/
+│       │       ├── LogUtil.java                   # 日志工具（BufferedWriter + 日志轮转 + Logcat）
+│       │       ├── IVideoPlayer.java              # 视频播放器接口
+│       │       ├── IjkVideoPlayer.java            # IJK 播放器（硬解/软解/倍速）
+│       │       ├── IjkPlayerBridge.java           # IJK JNI 桥接
+│       │       ├── IjkMediaHelper.java            # 媒体辅助（格式/缓冲/参数）
+│       │       └── parser/                        # 流地址解析（57 个 Java 文件，两端共用）
+│       │           ├── BaseParser.java            # 解析器基类
+│       │           ├── LocalHttpProxy.java        # 统一取流基类（HttpURLConnection 标准连接池）
+│       │           ├── Platform.java / Platforms.java        # 平台抽象（安卓/桌面）
+│       │           ├── AndroidPlatform.java       # 安卓平台实现（见 main/parser）
+│       │           ├── DesktopPlatform.java       # 桌面平台实现（桌面端专用，安卓端不使用）
+│       │           ├── ParserManager.java         # 解析器调度中心
+│       │           ├── YangshipinParser.java      # 央视频（硬编码 + capi 动态兜底自愈）
+│       │           ├── CctvParser.java            # 央视网
+│       │           ├── MgtvParser.java            # 芒果TV
+│       │           └── ...                        # 各省卫视 / 视频网站解析器
 │       ├── system/                      # System WebView 引擎 flavor
 │       │   └── java/com/ysplayer/
 │       │       ├── EngineFactory.java
@@ -235,7 +255,7 @@ python scripts/build_gui.py
 1. 将 APK 安装到 TV 盒子或手机
 2. 首次启动会初始化浏览器引擎（需等待数秒解压 native 库）
 3. 启动过程中自动执行图形 API 兼容性检测，版本不匹配时输出警告日志
-4. 测试版日志文件保存在：`/sdcard/YSPlayerLogs/ysplayer_*.log`（最多保留 5 个，自动轮转）
+4. 日志严格分离：Debug 包全量日志（logcat + 文件 `/sdcard/YSPlayerLogs/ysplayer_*.log`，最多保留 5 个自动轮转）；Release 包默认完全静默——logcat、日志文件、WebView console、ijk 原生 ffmpeg 日志全部关闭。若需在正式包上排障，可 `adb shell touch /sdcard/YSPlayerLogs/.force_log` 后重启应用临时开启，删除该标记文件重启即恢复静默
 
 ---
 
@@ -256,8 +276,8 @@ Release 签名支持通过环境变量注入正式密钥：
 
 ## 项目版本
 
-- **应用版本**：1.5.0 (versionCode: 动态生成 = 主版本号x1亿 + 秒级时间戳后8位，确保新构建可覆盖旧版本)
-- **构建工具版本**：v1.5.0 (scripts/build_gui.py)
+- **应用版本**：1.6.0 (versionCode: 动态生成 = 主版本×1亿 + 次版本×1千万 + 分钟级时间戳后7位，确保新构建可覆盖旧版本)
+- **构建工具版本**：v1.6.0 (scripts/build_gui.py)
 - **编译 SDK**：所有内核统一使用 API 33
 - **内核版本与 API 范围**：
   - gecko68: API 19 ~ 28

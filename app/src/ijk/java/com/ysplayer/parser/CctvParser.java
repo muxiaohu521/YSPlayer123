@@ -1,12 +1,11 @@
 package com.ysplayer.parser;
 
-import android.util.Base64;
-
 import com.ysplayer.LogUtil;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -32,6 +31,8 @@ public class CctvParser extends BaseParser {
     };
 
     private static final long CACHE_TTL_MS = 10 * 60 * 1000L;
+    // CDRM 签名（?b=）约 10 分钟过期：提前 2 分钟主动预签，避免到期后 CDN 黑洞卡顿。
+    private static final long CDRM_TOKEN_REFRESH_MS = 8 * 60 * 1000L;
     private static final long KEY_CACHE_TTL_MS = 60 * 60 * 1000L;
 
     private static byte[] sCachedAesKey;
@@ -41,6 +42,12 @@ public class CctvParser extends BaseParser {
     private static volatile Map<String, String> sChannelUrlCache;
     private static volatile long sChannelCacheTimestamp;
     private static final Object sChannelLock = new Object();
+
+    // 本地解密代理单例锁：stop（clearCache 路径）与 create（parse 路径）必须互斥，
+    // 否则快速连续切换会「旧 stop 线程 + 新 start 线程」竞态，导致旧端口未释放、
+    // 新代理启动失败，ParseServer 线程池被阻塞请求耗尽。
+    private static final Object sProxyLock = new Object();
+    private static LocalHttpProxy sProxy;
 
     public static void resetCaches() {
         synchronized (sChannelLock) {
@@ -135,6 +142,12 @@ public class CctvParser extends BaseParser {
     private static final Map<String, String> CHANNEL_ALIAS = new HashMap<>();
     static {
         CHANNEL_ALIAS.put("beijing", "btv1");
+        // cctvchild 的 CDRM 子清单在 CDN 侧已下线（主清单 200、子清单全部 404），
+        // 对齐 LiveTester1.1：少儿频道复用 cctv14 的在线 CDRM 线路。
+        CHANNEL_ALIAS.put("cctvchild", "cctv14");
+        // cctvjilu 的 CDRM 线路同样已退化（主清单 200、唯一子清单 hd 返回 404），
+        // 与 cctv9 同为 CCTV-9 纪录频道：复用 cctv9 的在线 CDRM 线路。
+        CHANNEL_ALIAS.put("cctvjilu", "cctv9");
         CHANNEL_ALIAS.put("zhejiang", null);
         CHANNEL_ALIAS.put("hunan", null);
     }
@@ -149,7 +162,17 @@ public class CctvParser extends BaseParser {
 
     @Override
     public void clearCache() {
+        stopProxy();
         resetCaches();
+    }
+
+    private static void stopProxy() {
+        synchronized (sProxyLock) {
+            if (sProxy != null) {
+                sProxy.stop();
+                sProxy = null;
+            }
+        }
     }
 
     @Override
@@ -191,30 +214,83 @@ public class CctvParser extends BaseParser {
                         return;
                     }
 
-                    String originalUrl = m3u8Url;
-                    m3u8Url = convertCdrmToHls(m3u8Url);
-                    if (!m3u8Url.equals(originalUrl)) {
-                        LogUtil.i(TAG + ": CDRM->HLS: " + originalUrl + " => " + m3u8Url);
-                    }
-
                     String name = CHANNEL_NAMES.containsKey(channelId)
                             ? CHANNEL_NAMES.get(channelId)
                             : (CHANNEL_NAMES.containsKey(resolvedId)
                                ? CHANNEL_NAMES.get(resolvedId) : channelId);
 
+                    // ---------- 风控头：模拟官方网页播放（Referer/Origin/UA 缺一不可） ----------
+                    Map<String, String> cdnHeaders = new HashMap<>();
+                    cdnHeaders.put("Referer", "https://tv.cctv.com/");
+                    cdnHeaders.put("Origin", "https://tv.cctv.com");
+                    cdnHeaders.put("User-Agent", resolveUa(userAgent));
+                    cdnHeaders.put("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
+
+                    String m3u8Base = m3u8Url.substring(0,
+                            m3u8Url.lastIndexOf('/') + 1);
+
+                    // ---------- 启动本地解密代理（稀疏 TEA 实时解密） ----------
+                    String remoteHost;
+                    try {
+                        remoteHost = new URL(m3u8Url).getHost();
+                    } catch (Exception e) {
+                        remoteHost = "dh5.cntv.cn";
+                    }
+
+                    int port;
+                    String localUrl;
+                    synchronized (sProxyLock) {
+                        // 并发 parse（快速切换解码方式/线路）会重复进入此处：先停掉旧实例再建新实例，
+                        // 与 stopProxy() 互斥，保证 sProxy 始终指向最新代理且旧端口被及时释放。
+                        if (sProxy != null) {
+                            sProxy.stop();
+                            sProxy = null;
+                        }
+                        sProxy = new LocalHttpProxy(remoteHost, m3u8Url, m3u8Base,
+                                cdnHeaders);
+                        final CctvTsDecrypt decryptor = new CctvTsDecrypt();
+                        sProxy.setSegmentTransformer(new LocalHttpProxy.SegmentTransformer() {
+                            @Override
+                            public byte[] transform(byte[] raw) {
+                                return decryptor.decrypt(raw);
+                            }
+                        });
+
+                        // CDRM 签名（?b=）约 10 分钟过期：注入续签回调（重新拉频道配置换新签名）
+                        // 并开启主动定时续签，在 token 到期前提前换新，避免到期后 CDN 黑洞卡顿。
+                        final String refreshChannelId = resolvedId;
+                        sProxy.setManifestUrlRefresher(new LocalHttpProxy.ManifestUrlRefresher() {
+                            @Override
+                            public String refreshM3u8Url() {
+                                Map<String, String> refreshed = refreshChannelUrls(userAgent);
+                                if (refreshed == null) return null;
+                                String newUrl = refreshed.get(refreshChannelId);
+                                if (newUrl != null) {
+                                    LogUtil.i(TAG + ": CDRM token refreshed for "
+                                            + refreshChannelId);
+                                }
+                                return newUrl;
+                            }
+                        });
+                        sProxy.setManifestRefreshIntervalMs(CDRM_TOKEN_REFRESH_MS);
+
+                        port = sProxy.start();
+                        localUrl = sProxy.getLocalUrl();
+                    }
+                    LogUtil.i(TAG + ": proxy on port " + port + " -> " + localUrl);
+
+                    // ---------- 回调（本地代理地址，视频完整解密） ----------
                     Map<String, String> playHeaders = defaultHeadersWithUA(
                             "https://tv.cctv.com/", userAgent);
                     playHeaders.put("Origin", "https://tv.cctv.com");
-                    playHeaders.put("Referer", "https://tv.cctv.com/");
 
                     List<ParseResult.QualityOption> options = new ArrayList<>();
-                    options.add(new ParseResult.QualityOption(m3u8Url, "720P", 1280, 720));
+                    options.add(new ParseResult.QualityOption(localUrl, "720P", 1280, 720));
 
-                    LogUtil.i(TAG + ": " + url + " -> " + name + " (720P) [AUDIO-ONLY]");
+                    LogUtil.i(TAG + ": " + url + " -> " + name + " (720P) [TS-DECRYPT]");
 
-                    ParseResult result = new ParseResult(m3u8Url, name, "720P",
+                    ParseResult result = new ParseResult(localUrl, name, "720P",
                             playHeaders, options);
-                    result.setAudioOnly(true);
                     callback.onSuccess(result);
 
                 } catch (Exception e) {
@@ -277,6 +353,18 @@ public class CctvParser extends BaseParser {
             sChannelUrlCache = fetchAndDecryptChannels(userAgent);
             sChannelCacheTimestamp = System.currentTimeMillis();
             return sChannelUrlCache;
+        }
+    }
+
+    /** 强制刷新频道 URL（绕过缓存），用于 CDRM 签名过期后重新拉取换新。 */
+    private Map<String, String> refreshChannelUrls(String userAgent) {
+        synchronized (sChannelLock) {
+            Map<String, String> refreshed = fetchAndDecryptChannels(userAgent);
+            if (refreshed != null) {
+                sChannelUrlCache = refreshed;
+                sChannelCacheTimestamp = System.currentTimeMillis();
+            }
+            return refreshed;
         }
     }
 
@@ -451,7 +539,7 @@ public class CctvParser extends BaseParser {
         if (keyIv == null || keyIv[0] == null || keyIv[1] == null) return null;
 
         try {
-            byte[] cipherText = Base64.decode(base64Data, Base64.DEFAULT);
+            byte[] cipherText = Crypto.base64Decode(base64Data);
             SecretKeySpec keySpec = new SecretKeySpec(keyIv[0], "AES");
             IvParameterSpec ivSpec = new IvParameterSpec(keyIv[1]);
             Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
@@ -470,14 +558,14 @@ public class CctvParser extends BaseParser {
             Matcher km = LIVEPLAYER_KEY_PATTERN.matcher(js);
             while (km.find()) {
                 try {
-                    byte[] kb = Base64.decode(km.group(1), Base64.DEFAULT);
+                    byte[] kb = Crypto.base64Decode(km.group(1));
                     if (kb.length == 32) keyCandidates.add(kb);
                 } catch (Exception ignored) {}
             }
             Matcher im = LIVEPLAYER_IV_PATTERN.matcher(js);
             while (im.find()) {
                 try {
-                    byte[] ib = Base64.decode(im.group(1), Base64.DEFAULT);
+                    byte[] ib = Crypto.base64Decode(im.group(1));
                     if (ib.length == 16) ivCandidates.add(ib);
                 } catch (Exception ignored) {}
             }
@@ -520,7 +608,7 @@ public class CctvParser extends BaseParser {
         Matcher km = LIVEPLAYER_KEY_PATTERN.matcher(js);
         while (km.find()) {
             try {
-                byte[] keyBytes = Base64.decode(km.group(1), Base64.DEFAULT);
+                byte[] keyBytes = Crypto.base64Decode(km.group(1));
                 if (keyBytes.length == 32) {
                     keyCandidates.add(keyBytes);
                 }
@@ -530,7 +618,7 @@ public class CctvParser extends BaseParser {
         Matcher im = LIVEPLAYER_IV_PATTERN.matcher(js);
         while (im.find()) {
             try {
-                byte[] ivBytes = Base64.decode(im.group(1), Base64.DEFAULT);
+                byte[] ivBytes = Crypto.base64Decode(im.group(1));
                 if (ivBytes.length == 16) {
                     ivCandidates.add(ivBytes);
                 }
@@ -579,7 +667,7 @@ public class CctvParser extends BaseParser {
         for (byte[] key : keyCandidates) {
             for (byte[] iv : ivCandidates) {
                 try {
-                    byte[] cipherText = Base64.decode(base64Data, Base64.DEFAULT);
+                    byte[] cipherText = Crypto.base64Decode(base64Data);
                     SecretKeySpec keySpec = new SecretKeySpec(key, "AES");
                     IvParameterSpec ivSpec = new IvParameterSpec(iv);
                     Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");

@@ -5,6 +5,7 @@ import com.ysplayer.LogUtil;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.net.URL;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -34,10 +35,15 @@ public class MgtvParser extends BaseParser {
     private static final String DOMAIN = "mgtv.com";
     private static final String LIVE_SOURCE_URL =
             "https://pwlp.bz.mgtv.com/v1/live/source";
-    // 【测试】硬编码兜底值已注释：抓取失败时密钥为 null，签名直接失效以便暴露问题。
-    // private static final String SIGN_SECRET = "LMFwh1k1m@pvt#Pt";
+    // 官网前端 JS 硬编码的签名密钥（clientSecret）。作为内置兜底默认值，冷启动无需等待网络即可签名。
+    private static final String SIGN_SECRET = "LMFwh1k1m@pvt#Pt";
+    // 持久化键：官网改密钥后，云端抓取到的新值落盘，下次冷启动直接复用。
+    private static final String SIGN_SECRET_PERSIST_KEY = "mgtv.sign_secret";
     private static final String DEVICE_ID = UUID.randomUUID().toString();
     private static final long CACHE_TTL_MS = 10 * 60 * 1000L;
+    // 主动预签间隔：签名 token 约 10 分钟有效期，提前约 2 分钟换新（~80%）。
+    private static final long PROACTIVE_REFRESH_MS = 8 * 60 * 1000L;
+    private static LocalHttpProxy sProxy;
 
     // ---- 签名密钥自动抓取 ----
     private static final String PAGE_URL = "https://www.mgtv.com/l/1000196.html";
@@ -49,7 +55,7 @@ public class MgtvParser extends BaseParser {
     private static final Pattern SECRET_PAT =
             Pattern.compile("clientSecret[^;]{0,120}?:\"([^\"]+)\"");
 
-    private static volatile String sSignSecret = null;              // 当前生效密钥（仅自动抓取成功后更新；测试期无硬编码兜底）
+    private static volatile String sSignSecret = loadSignSecret();  // 当前生效密钥（持久化值优先，兜底内置硬编码）
     private static volatile long sSignSecretCheckedAt = 0L;         // 上次「成功」抓取密钥的时间戳
     private static volatile long sSignSecretRetryAfter = 0L;        // 抓取失败后的重试时间
     private static volatile FutureTask<String> sSecretRefreshTask = null; // 并发去重：进行中的抓取
@@ -93,8 +99,8 @@ public class MgtvParser extends BaseParser {
 
     @Override
     public void clearCache() {
+        stopProxy();
         synchronized (sSecretLock) {
-            sSignSecret = null;
             sSignSecretCheckedAt = 0;
             sSignSecretRetryAfter = 0;
             sSecretRefreshTask = null;
@@ -129,11 +135,13 @@ public class MgtvParser extends BaseParser {
                     playHeaders.put("Origin", "https://www.mgtv.com");
                     playHeaders.put("Referer", "https://www.mgtv.com/");
 
+                    String localUrl = startProxy(m3u8Url, playHeaders, channelId, userAgent);
+
                     List<ParseResult.QualityOption> options = new ArrayList<>();
-                    options.add(new ParseResult.QualityOption(m3u8Url, "720P", 1280, 720));
+                    options.add(new ParseResult.QualityOption(localUrl, "720P", 1280, 720));
 
                     LogUtil.i(TAG + ": parsed -> " + name);
-                    callback.onSuccess(new ParseResult(m3u8Url, name, "720P",
+                    callback.onSuccess(new ParseResult(localUrl, name, "720P",
                             playHeaders, options));
                 } catch (Exception e) {
                     LogUtil.e(TAG + ": parse failed", e);
@@ -192,6 +200,38 @@ public class MgtvParser extends BaseParser {
         } catch (Exception e) {
             LogUtil.e(TAG + ": fetch live source failed", e);
             return null;
+        }
+    }
+
+    // 清单拉取与分片转发统一下沉到 LocalHttpProxy；token 过期（403）时重新调用签名接口续签。
+    private String startProxy(final String m3u8Url, Map<String, String> headers,
+                              final String channelId, final String userAgent) {
+        stopProxy();
+        try {
+            String host = new URL(m3u8Url).getHost();
+            String base = m3u8Url.substring(0, m3u8Url.lastIndexOf('/') + 1);
+            LocalHttpProxy proxy = new LocalHttpProxy(host, m3u8Url, base, headers);
+            proxy.setManifestUrlRefresher(new LocalHttpProxy.ManifestUrlRefresher() {
+                @Override
+                public String refreshM3u8Url() {
+                    return fetchLiveSource(channelId, userAgent);
+                }
+            });
+            // 短效签名 token（约 10 分钟）主动预签：提前换新，避免分片在到期窗口内 403/hang。
+            proxy.setManifestRefreshIntervalMs(PROACTIVE_REFRESH_MS);
+            proxy.start();
+            sProxy = proxy;
+            return proxy.getLocalUrl();
+        } catch (Exception e) {
+            LogUtil.e(TAG + ": proxy start failed", e);
+            return m3u8Url;
+        }
+    }
+
+    private static void stopProxy() {
+        if (sProxy != null) {
+            sProxy.stop();
+            sProxy = null;
         }
     }
 
@@ -296,10 +336,15 @@ public class MgtvParser extends BaseParser {
                 public String call() {
                     String fetched = fetchSignSecret(userAgent);
                     if (fetched != null) {
-                        sSignSecret = fetched;
                         sSignSecretCheckedAt = System.currentTimeMillis();
                         sSignSecretRetryAfter = 0;
-                        LogUtil.i(TAG + ": sign secret refreshed from cloud");
+                        if (!fetched.equals(sSignSecret)) {
+                            sSignSecret = fetched;
+                            persistSignSecret(fetched);
+                            LogUtil.i(TAG + ": sign secret refreshed from cloud and persisted");
+                        } else {
+                            LogUtil.i(TAG + ": sign secret unchanged");
+                        }
                     } else {
                         // 失败只设置短冷却重试，不更新 CheckedAt，避免失败被缓存 30 分钟
                         sSignSecretRetryAfter = System.currentTimeMillis() + SIGN_SECRET_RETRY_MS;
@@ -317,21 +362,31 @@ public class MgtvParser extends BaseParser {
 
     /**
      * 等待密钥就绪（含冷却期与并发去重）。解析运行在线程池，允许短暂阻塞。
-     * 抓取失败且无可用密钥时抛错，让播放直接失败以暴露问题。
+     * 冷启动时 sSignSecret 已由持久化值/内置硬编码填充，永不返回 null，直接秒出。
      */
-    private static String getSignSecret(String userAgent) throws Exception {
-        FutureTask<String> task = ensureSignSecretAsync(userAgent);
-        if (task != null) {
-            try {
-                String fetched = task.get();
-                if (fetched != null) return fetched;
-            } catch (Exception ignored) {
-            }
-        }
-        if (sSignSecret == null) {
-            throw new Exception("芒果TV签名密钥抓取失败，暂无可用密钥");
-        }
+    private static String getSignSecret(String userAgent) {
         return sSignSecret;
+    }
+
+    /** 冷启动加载密钥：优先持久化的历史成功值，否则回退内置硬编码。 */
+    private static String loadSignSecret() {
+        try {
+            String persisted = Platforms.get().readPersistedText(SIGN_SECRET_PERSIST_KEY);
+            if (persisted != null && !persisted.isEmpty()) {
+                LogUtil.i(TAG + ": sign secret loaded from persisted state");
+                return persisted;
+            }
+        } catch (Exception ignored) {
+        }
+        return SIGN_SECRET;
+    }
+
+    /** 云端抓到新密钥后落盘，供下次冷启动直接复用（失败静默忽略）。 */
+    private static void persistSignSecret(String secret) {
+        try {
+            Platforms.get().writePersistedText(SIGN_SECRET_PERSIST_KEY, secret);
+        } catch (Exception ignored) {
+        }
     }
 
     private String buildQuery(Map<String, String> params) {

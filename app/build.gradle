@@ -42,7 +42,7 @@ android {
         applicationId "com.ysplayer"
         minSdkVersion androidApi
         targetSdkVersion targetSdkApi
-        versionName "1.5.0"
+        versionName "1.6.0"
         // versionCode = 主版本×1亿 + 次版本×1千万 + 分钟级时间戳后7位(回绕周期~19年)
         // 三层版本号全部参与运算，确保升高版本号必然产生更大的 versionCode
         def _major = versionName.split("\\.")[0].toInteger()
@@ -228,6 +228,9 @@ dependencies {
     implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
     implementation 'com.google.android.material:material:1.9.0'
 
+    // 纯 Java JS 解释器（解析器动态签名函数执行，兼容安卓 5，无主线程/内核依赖）
+    implementation 'org.mozilla:rhino:1.7.14'
+
     // ijkplayer (外部共享 IJK 模式: Crosswalk/X5/Gecko68)
     // Gecko 内核内置 geckoview-ijkplayer，System 不支持 IJK，二者不打包
 
@@ -372,7 +375,7 @@ project.afterEvaluate {
     if (!cliKernel) missing << 'kernel'
     if (!cliArch)   missing << 'arch'
     if (missing) {
-        throw new GradleException(
+        throw new org.gradle.api.GradleException(
             "CLI 构建模式缺少参数: ${missing.join(', ')}\n" +
             "用法: gradlew.bat customBuild -Papi=<N> -Pkernel=<name> -Parch=<name> [-PbuildType=release|debug] [-Pclean]")
     }
@@ -388,7 +391,7 @@ project.afterEvaluate {
 
     if (!v.containsKey(cliArch))   errors << "无效架构 '${cliArch}'，可选: ${v.keySet()}"
     if (!k.containsKey(cliKernel))  errors << "无效内核 '${cliKernel}'，可选: ${k.keySet()}"
-    if (errors) throw new GradleException(errors.join('\n'))
+    if (errors) throw new org.gradle.api.GradleException(errors.join('\n'))
 
     def api = project.findProperty('api')?.toInteger() ?: 21
     def buildType = project.findProperty('buildType') ?: 'release'
@@ -400,7 +403,7 @@ project.afterEvaluate {
     if (api < ke.minSdk)  errors << "内核 '${cliKernel}' 需要 minSdk ${ke.minSdk}，当前 API ${api} 不满足"
     if (api > ke.maxSdk)  errors << "内核 '${cliKernel}' 最高支持 maxSdk ${ke.maxSdk}，当前 API ${api} 超出"
 
-    if (errors) throw new GradleException(errors.join('\n'))
+    if (errors) throw new org.gradle.api.GradleException(errors.join('\n'))
 
     def taskName = "assemble${cliArch.capitalize()}${cliKernel.capitalize()}${buildType.capitalize()}"
 

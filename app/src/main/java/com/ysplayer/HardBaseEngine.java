@@ -8,6 +8,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
+import android.webkit.ConsoleMessage;
 import android.webkit.SslErrorHandler;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -144,6 +145,19 @@ public class HardBaseEngine implements WebEngine {
                 mFullscreenView = null;
                 mFullscreenCallback = null;
             }
+
+            /**
+             * 吞掉网页 console 输出：不重写本方法时 Chromium 会把 console 直接写进 logcat，
+             * 正式版必须返回 true 阻断该默认行为；仅日志开启时才走 LogUtil 输出。
+             */
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage msg) {
+                if (msg != null && LogUtil.isEnabled()) {
+                    LogUtil.i(TAG + ": console " + msg.messageLevel() + " "
+                            + msg.sourceId() + ":" + msg.lineNumber() + " " + msg.message());
+                }
+                return true;
+            }
         };
     }
 
@@ -165,7 +179,7 @@ public class HardBaseEngine implements WebEngine {
         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
 
-        if (BuildConfig.LOG_ENABLED) {
+        if (LogUtil.isEnabled()) {
             WebView.setWebContentsDebuggingEnabled(true);
         }
 

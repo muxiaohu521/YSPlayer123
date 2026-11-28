@@ -5,6 +5,7 @@ import com.ysplayer.LogUtil;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.net.URL;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -38,6 +39,7 @@ public class HebrtvParser extends BaseParser {
     private static volatile List<ChannelInfo> sChannelList;
     private static volatile long sChannelExpiresAt;
     private static final Object sChannelLock = new Object();
+    private static LocalHttpProxy sProxy;
 
     private static final Pattern INDEX_PAT =
             Pattern.compile("[?&]index=(\\d+)");
@@ -66,6 +68,7 @@ public class HebrtvParser extends BaseParser {
 
     @Override
     public void clearCache() {
+        stopProxy();
         sChannelList = null;
         sChannelExpiresAt = 0;
     }
@@ -107,15 +110,18 @@ public class HebrtvParser extends BaseParser {
                         return;
                     }
 
-                    String signedUrl = signStreamUrl(ch);
+                    final ChannelInfo targetCh = ch;
+                    String signedUrl = signStreamUrl(targetCh);
                     String displayName = NAME_OVERRIDES[index];
 
                     Map<String, String> playHeaders = new HashMap<>();
                     playHeaders.put("Referer", "https://www.hebrts.cn/");
                     playHeaders.put("Origin", "https://www.hebrts.cn");
 
+                    String localUrl = startProxy(signedUrl, playHeaders, targetCh);
+
                     LogUtil.i(TAG + ": " + displayName + " -> " + signedUrl);
-                    callback.onSuccess(new ParseResult(signedUrl, displayName,
+                    callback.onSuccess(new ParseResult(localUrl, displayName,
                             "默认", playHeaders, null));
                 } catch (Exception e) {
                     LogUtil.e(TAG + ": parse failed", e);
@@ -123,6 +129,41 @@ public class HebrtvParser extends BaseParser {
                 }
             }
         });
+    }
+
+    // 清单拉取与分片转发统一下沉到 LocalHttpProxy；签名过期（403）时重新签名续签。
+    private String startProxy(String m3u8Url, Map<String, String> headers,
+                              final ChannelInfo ch) {
+        stopProxy();
+        try {
+            String host = new URL(m3u8Url).getHost();
+            String base = m3u8Url.substring(0, m3u8Url.lastIndexOf('/') + 1);
+            LocalHttpProxy proxy = new LocalHttpProxy(host, m3u8Url, base, headers);
+            proxy.setManifestUrlRefresher(new LocalHttpProxy.ManifestUrlRefresher() {
+                @Override
+                public String refreshM3u8Url() {
+                    try {
+                        return signStreamUrl(ch);
+                    } catch (Exception e) {
+                        LogUtil.e(TAG + ": re-sign failed", e);
+                        return null;
+                    }
+                }
+            });
+            proxy.start();
+            sProxy = proxy;
+            return proxy.getLocalUrl();
+        } catch (Exception e) {
+            LogUtil.e(TAG + ": proxy start failed", e);
+            return m3u8Url;
+        }
+    }
+
+    private static void stopProxy() {
+        if (sProxy != null) {
+            sProxy.stop();
+            sProxy = null;
+        }
     }
 
     private static int extractIndex(String url) {

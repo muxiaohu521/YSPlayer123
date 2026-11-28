@@ -22,7 +22,6 @@ public final class ParserManager {
 
     private void registerParsers() {
         parsers.add(new YangshipinParser());
-        parsers.add(new CctvParser());
         parsers.add(new IqiluParser());
         parsers.add(new JstvParser());
         parsers.add(new QtvParser());
@@ -43,6 +42,19 @@ public final class ParserManager {
         parsers.add(new HbtvParser());
         parsers.add(new HnntvParser());
         parsers.add(new JxntvParser());
+        parsers.add(new BilibiliParser());
+        parsers.add(new BilibiliLiveParser());
+        parsers.add(new DouyinParser());
+        parsers.add(new DouyuParser());
+        parsers.add(new HuyaParser());
+        parsers.add(new YyParser());
+        parsers.add(new ChongqingParser());
+        parsers.add(new GansuParser());
+        parsers.add(new XizangParser());
+        parsers.add(new YunnanParser());
+        parsers.add(new CnrRadioParser());
+        parsers.add(new CctvParser());
+        parsers.add(new GenericParser());
 
         LogUtil.i(TAG + ": registered " + parsers.size() + " parsers");
     }
@@ -71,9 +83,8 @@ public final class ParserManager {
             return;
         }
         LogUtil.i(TAG + ": using parser [" + parser.getName() + "] for: " + url);
-        if (parser instanceof YangshipinParser) {
-            YangshipinParser.warmUp(userAgent);
-        }
+        // 央视频已改为「硬编码 BUILTIN_SID 优先，仅当前频道缺失时动态兜底」，不再启动时
+        // 全量扫描 capi 频道列表（避免一次拉全部 64 个频道触发上游风控）。
         parser.parse(url, userAgent, callback);
     }
 

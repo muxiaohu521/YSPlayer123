@@ -1,12 +1,11 @@
 package com.ysplayer.parser;
 
-import android.util.Base64;
-
 import com.ysplayer.LogUtil;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.net.URL;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
@@ -30,14 +29,15 @@ public class JstvParser extends BaseParser {
     private static final String CHANNEL_LIST_URL = "https://publish-lizhi.jstv.com/nav/8385";
 
     // ---- 流签名参数 ----
-    // 2026-11-09 核对官网 JS（live.jstv.com 的 encodeLiveUrl）：签名密钥已更新，
-    // 旧参数 'wrf2yJaCwC8HX3cfJz8P' 会令全部频道的 HLS 返回 403。
-    // 密钥在官网前端 JS 中以 atob(字符串.slice(6,-3)) 混淆存储，会随官网重新发布而变更，
-    // 因此实现 fetchStreamSecret() 自动云端抓取更新。
-    // 【测试】硬编码兜底值已注释：抓取失败时密钥为 null，签名直接失效以便暴露问题。
-    // private static final String STREAM_SECRET = "enxG6z6eEWFWKHeTFNQ8";
+    // 官网前端 JS 硬编码的流签名密钥（encodeLiveUrl 使用）。
+    // 作为内置兜底默认值，冷启动无需等待网络即可签名；旧参数 'wrf2yJaCwC8HX3cfJz8P' 会让全部频道 403。
+    private static final String STREAM_SECRET = "enxG6z6eEWFWKHeTFNQ8";
+    // 持久化键：官网改密钥后，云端抓取到的新值落盘，下次冷启动直接复用。
+    private static final String STREAM_SECRET_PERSIST_KEY = "jstv.stream_secret";
     private static final String STREAM_HOST = "litchi-play-encrypted-site.jstv.com";
     private static final int STREAM_TTL_SECONDS = 180;
+    // 主动预签间隔：签名 180s 有效期提前约 30s 换新（~80%），避免分片在到期窗口内 403/hang。
+    private static final long PROACTIVE_REFRESH_MS = 150 * 1000L;
 
     // ---- 密钥自动抓取 ----
     private static final String PAGE_URL = "https://live.jstv.com/";
@@ -61,7 +61,7 @@ public class JstvParser extends BaseParser {
     private static volatile long sChannelRetryAfter;
     private static final Object sChannelLock = new Object();
 
-    private static volatile String sStreamSecret = null;   // 当前生效密钥（仅自动抓取成功后更新；测试期无硬编码兜底）
+    private static volatile String sStreamSecret = loadStreamSecret();   // 当前生效密钥（持久化值优先，兜底内置硬编码）
     private static volatile long sStreamSecretCheckedAt = 0L;       // 上次「成功」抓取密钥时间戳
     private static volatile long sStreamSecretRetryAfter = 0L;      // 抓取失败后的重试时间
     private static volatile FutureTask<String> sSecretRefreshTask = null; // 并发去重：进行中的抓取
@@ -90,6 +90,7 @@ public class JstvParser extends BaseParser {
     }
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static LocalHttpProxy sProxy;
 
     private static final Pattern CHANNEL_ID_PAT =
             Pattern.compile("channelId=(\\d+)");
@@ -141,6 +142,7 @@ public class JstvParser extends BaseParser {
 
     @Override
     public void clearCache() {
+        stopProxy();
         synchronized (sTokenLock) {
             sCachedToken = null;
             sTokenExpiresAt = 0;
@@ -223,7 +225,8 @@ public class JstvParser extends BaseParser {
                     }
 
                     // Step4: 对取流地址签名
-                    String signedUrl = signStreamUrl(channel.rawUrl, userAgent);
+                    final ChannelInfo channelInfo = channel;
+                    String signedUrl = signStreamUrl(channelInfo.rawUrl, userAgent);
 
                     // Step5: 构建防盗链请求头
                     Map<String, String> playHeaders = new HashMap<>();
@@ -233,10 +236,12 @@ public class JstvParser extends BaseParser {
                     playHeaders.put("Accept", "*/*");
                     playHeaders.put("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
 
+                    String localUrl = startProxy(signedUrl, playHeaders, channelInfo, userAgent);
+
                     // Step6: 构建清晰度选项
                     List<ParseResult.QualityOption> options = new ArrayList<>();
                     String label = detectQualityLabel(signedUrl);
-                    options.add(new ParseResult.QualityOption(signedUrl, label, 0,
+                    options.add(new ParseResult.QualityOption(localUrl, label, 0,
                             labelToHeight(label)));
 
                     String channelName = CHANNEL_NAMES.containsKey(extraId)
@@ -246,7 +251,7 @@ public class JstvParser extends BaseParser {
                     LogUtil.i(TAG + ": channelId=" + channelId + " extraId=" + extraId
                             + " -> " + channelName + " (" + label + ")");
 
-                    callback.onSuccess(new ParseResult(signedUrl, channelName, label,
+                    callback.onSuccess(new ParseResult(localUrl, channelName, label,
                             playHeaders, options));
 
                 } catch (Exception e) {
@@ -258,6 +263,43 @@ public class JstvParser extends BaseParser {
     }
 
     // ======================== 鉴权 ========================
+
+    // 清单拉取与分片转发统一下沉到 LocalHttpProxy；token 过期（403）时重新签名续签。
+    private String startProxy(final String signedUrl, Map<String, String> headers,
+                              final ChannelInfo channel, final String userAgent) {
+        stopProxy();
+        try {
+            String host = new URL(signedUrl).getHost();
+            String base = signedUrl.substring(0, signedUrl.lastIndexOf('/') + 1);
+            LocalHttpProxy proxy = new LocalHttpProxy(host, signedUrl, base, headers);
+            proxy.setManifestUrlRefresher(new LocalHttpProxy.ManifestUrlRefresher() {
+                @Override
+                public String refreshM3u8Url() {
+                    try {
+                        return signStreamUrl(channel.rawUrl, userAgent);
+                    } catch (Exception e) {
+                        LogUtil.e(TAG + ": re-sign failed", e);
+                        return null;
+                    }
+                }
+            });
+            // 短效签名（180s）主动预签：提前换新，避免分片在到期窗口内 403/hang。
+            proxy.setManifestRefreshIntervalMs(PROACTIVE_REFRESH_MS);
+            proxy.start();
+            sProxy = proxy;
+            return proxy.getLocalUrl();
+        } catch (Exception e) {
+            LogUtil.e(TAG + ": proxy start failed", e);
+            return signedUrl;
+        }
+    }
+
+    private static void stopProxy() {
+        if (sProxy != null) {
+            sProxy.stop();
+            sProxy = null;
+        }
+    }
 
     /**
      * 获取匿名 Web JWT，带缓存。
@@ -328,7 +370,7 @@ public class JstvParser extends BaseParser {
             // Base64url → Base64
             String b64 = parts[1].replace('-', '+').replace('_', '/');
             while (b64.length() % 4 != 0) b64 += "=";
-            byte[] decoded = Base64.decode(b64, Base64.DEFAULT);
+            byte[] decoded = Crypto.base64Decode(b64);
             JSONObject claims = new JSONObject(new String(decoded, "UTF-8"));
             long exp = claims.optLong("exp", 0);
             return exp * 1000L;
@@ -572,7 +614,7 @@ public class JstvParser extends BaseParser {
                 if (eq != -1 && eq < sub.length() - 2) continue;
                 String dec = null;
                 try {
-                    dec = new String(Base64.decode(sub, Base64.DEFAULT), "UTF-8");
+                    dec = new String(Crypto.base64Decode(sub), "UTF-8");
                 } catch (Exception ignored) {
                 }
                 if (dec != null && dec.matches("[A-Za-z0-9]{16,48}")) {
@@ -660,10 +702,15 @@ public class JstvParser extends BaseParser {
                 public String call() {
                     String fetched = fetchStreamSecret(userAgent);
                     if (fetched != null) {
-                        sStreamSecret = fetched;
                         sStreamSecretCheckedAt = System.currentTimeMillis();
                         sStreamSecretRetryAfter = 0;
-                        LogUtil.i(TAG + ": stream secret refreshed from cloud");
+                        if (!fetched.equals(sStreamSecret)) {
+                            sStreamSecret = fetched;
+                            persistStreamSecret(fetched);
+                            LogUtil.i(TAG + ": stream secret refreshed from cloud and persisted");
+                        } else {
+                            LogUtil.i(TAG + ": stream secret unchanged");
+                        }
                     } else {
                         // 失败只设置短冷却重试，不更新 CheckedAt，避免失败被缓存 30 分钟
                         sStreamSecretRetryAfter = System.currentTimeMillis() + SECRET_RETRY_MS;
@@ -681,21 +728,31 @@ public class JstvParser extends BaseParser {
 
     /**
      * 等待密钥就绪（含冷却期与并发去重）。解析运行在线程池，允许短暂阻塞。
-     * 抓取失败且无可用密钥时抛错，让播放直接失败以暴露问题。
+     * 冷启动时 sStreamSecret 已由持久化值/内置硬编码填充，永不返回 null，直接秒出。
      */
-    private static String getStreamSecret(String userAgent) throws Exception {
-        FutureTask<String> task = ensureStreamSecretAsync(userAgent);
-        if (task != null) {
-            try {
-                String fetched = task.get();
-                if (fetched != null) return fetched;
-            } catch (Exception ignored) {
-            }
-        }
-        if (sStreamSecret == null) {
-            throw new Exception("荔枝网签名密钥抓取失败，暂无可用密钥");
-        }
+    private static String getStreamSecret(String userAgent) {
         return sStreamSecret;
+    }
+
+    /** 冷启动加载密钥：优先持久化的历史成功值，否则回退内置硬编码。 */
+    private static String loadStreamSecret() {
+        try {
+            String persisted = Platforms.get().readPersistedText(STREAM_SECRET_PERSIST_KEY);
+            if (persisted != null && !persisted.isEmpty()) {
+                LogUtil.i(TAG + ": stream secret loaded from persisted state");
+                return persisted;
+            }
+        } catch (Exception ignored) {
+        }
+        return STREAM_SECRET;
+    }
+
+    /** 云端抓到新密钥后落盘，供下次冷启动直接复用（失败静默忽略）。 */
+    private static void persistStreamSecret(String secret) {
+        try {
+            Platforms.get().writePersistedText(STREAM_SECRET_PERSIST_KEY, secret);
+        } catch (Exception ignored) {
+        }
     }
 
     // ======================== 辅助方法 ========================
